@@ -1,17 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Building2,
   Check,
   CheckSquare,
   Download,
   FileSpreadsheet,
   FileText,
+  Loader2,
   Printer,
   Square,
   UserMinus,
   Users,
   X,
 } from 'lucide-react';
+import { api } from '../api';
 import type { AppSettings, AuthUser, Employee, Office, PkwtListItem } from '../types';
 import { formatLongDate, formatRupiah, formatShortDate, formatSisaKontrak } from '../utils/format';
 import { PremiumDropdown } from './PremiumDropdown';
@@ -27,6 +30,7 @@ interface PdfReportModalProps {
   settings?: AppSettings | null;
   authUser?: AuthUser | null;
   onClose: () => void;
+  onNotify?: (msg: string, type?: 'ok' | 'err') => void;
 }
 
 interface ColumnDef<T> {
@@ -115,6 +119,7 @@ const OFFICE_COLUMNS: ColumnDef<Office>[] = [
   { key: 'nama_pimpinan', label: 'Pimpinan / Kacab', defaultChecked: true, render: (o) => o.nama_pimpinan || '-' },
   { key: 'no_telp_kacab', label: 'Telepon Kacab', defaultChecked: true, render: (o) => o.no_telp_kacab || '-' },
   { key: 'total_aktif', label: 'Karyawan Aktif', defaultChecked: true, align: 'center', render: (o) => String(o.total_aktif ?? 0), badgeType: () => 'green' },
+  { key: 'min_manpower', label: 'Minimal Manpower', defaultChecked: true, align: 'center', render: (o) => String(o.min_manpower ?? 0) },
   { key: 'total_resign', label: 'Arsip Keluar', defaultChecked: true, align: 'center', render: (o) => String(o.total_resign ?? 0), badgeType: () => 'gray' },
 ];
 
@@ -135,19 +140,25 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
   settings,
   authUser,
   onClose,
+  onNotify,
 }) => {
   const [dataset, setDataset] = useState<PdfReportDataset>(initialDataset);
   const [officeFilter, setOfficeFilter] = useState<string>('ALL');
   const [contractFilter, setContractFilter] = useState<string>('ALL');
+  const [paperSize, setPaperSize] = useState<'A4' | 'F4' | 'LETTER'>('A4');
   const [orientation, setOrientation] = useState<'landscape' | 'portrait'>('landscape');
   const [reportTitle, setReportTitle] = useState<string>('');
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [downloading, setDownloading] = useState(false);
+  const [printing, setPrinting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
     if (open) {
       setDataset(initialDataset);
       setOfficeFilter('ALL');
       setContractFilter('ALL');
+      setErrorMsg('');
     }
   }, [open, initialDataset]);
 
@@ -203,9 +214,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
 
   const chosenColumns = availableColumns.filter((c) => selectedKeys.includes(c.key));
 
-  const handleGeneratePdf = () => {
-    if (chosenColumns.length === 0) return;
-
+  const buildReportMeta = () => {
     const companyName = settings?.company_name || settings?.app_name || 'HRIS Enterprise';
     const appName = settings?.app_name || 'Data Karyawan';
     const now = new Date();
@@ -215,7 +224,91 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       officeFilter === 'ALL'
         ? 'Semua Area / Kantor Cabang'
         : offices.find((o) => String(o.id) === officeFilter)?.nama_area || '-';
+    const uniqueAreasCount =
+      dataset === 'offices'
+        ? filteredRows.length
+        : new Set(filteredRows.map((r) => r.nama_area || r.office_id)).size;
+    const printedBy = `${authUser?.name || 'Admin'} (${(authUser?.role || 'admin').toUpperCase()})`;
+    const formatLabel = `${paperSize} ${orientation === 'landscape' ? 'Landscape' : 'Portrait'}`;
+    return {
+      companyName,
+      appName,
+      printedAt: `${dateLabel}, ${timeLabel} WIB`,
+      officeName,
+      uniqueAreasCount,
+      printedBy,
+      formatLabel,
+    };
+  };
+
+  const handleDownloadPdf = async () => {
+    if (chosenColumns.length === 0 || downloading) return;
+    setErrorMsg('');
+    setDownloading(true);
+    try {
+      const meta = buildReportMeta();
+      const payload = {
+        title: reportTitle.trim() || 'Laporan Database',
+        companyName: meta.companyName,
+        appName: meta.appName,
+        printedAt: meta.printedAt,
+        officeLabel: meta.officeName,
+        printedBy: meta.printedBy,
+        paperSize,
+        orientation,
+        summaryCards: [
+          { label: 'Total Baris Data', value: `${filteredRows.length} Data` },
+          { label: 'Area Tercakup', value: `${meta.uniqueAreasCount} Area` },
+          { label: 'Kolom Ditampilkan', value: `${chosenColumns.length} Kolom` },
+          { label: 'Format Kertas', value: meta.formatLabel },
+        ],
+        columns: chosenColumns.map((c) => ({
+          key: c.key,
+          label: c.label,
+          align: c.align || 'left',
+        })),
+        rows: filteredRows.map((row) => ({
+          cells: chosenColumns.map((col) => ({
+            text: col.render(row),
+            badge: col.badgeType ? col.badgeType(row) : null,
+          })),
+        })),
+      };
+
+      const { blob, filename } = await api.downloadReportPdf(payload);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      onNotify?.(`Laporan PDF berhasil diunduh ke perangkat (${filename}).`, 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengunduh file PDF.';
+      setErrorMsg(msg);
+      onNotify?.(msg, 'err');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handlePrintReport = () => {
+    if (chosenColumns.length === 0 || printing) return;
+    setErrorMsg('');
+    setPrinting(true);
+
+    const meta = buildReportMeta();
     const logoUrl = `${window.location.origin}/logo-bsm.png`;
+    const cssPageSize =
+      paperSize === 'F4'
+        ? orientation === 'landscape'
+          ? '330mm 215mm'
+          : '215mm 330mm'
+        : paperSize === 'LETTER'
+          ? `letter ${orientation}`
+          : `A4 ${orientation}`;
 
     const badgeStyle = (type: string | null) => {
       if (type === 'green') return 'background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;';
@@ -251,19 +344,14 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
             })
             .join('');
 
-    const uniqueAreasCount =
-      dataset === 'offices'
-        ? filteredRows.length
-        : new Set(filteredRows.map((r) => r.nama_area || r.office_id)).size;
-
     const html = `<!doctype html>
 <html lang="id">
 <head>
   <meta charset="UTF-8" />
-  <title>${escapeHtml(reportTitle)} - ${escapeHtml(companyName)}</title>
+  <title>${escapeHtml(reportTitle)} - ${escapeHtml(meta.companyName)}</title>
   <style>
     @page {
-      size: A4 ${orientation};
+      size: ${cssPageSize};
       margin: 12mm 11mm 14mm 11mm;
     }
     * { box-sizing: border-box; }
@@ -288,28 +376,10 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       border: 1px solid #cfe0f7;
       margin-bottom: 12px;
     }
-    .brand-block {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-    .brand-block img {
-      height: 44px;
-      width: auto;
-      object-fit: contain;
-    }
-    .report-title {
-      margin: 0;
-      font-size: 15.5px;
-      font-weight: 800;
-      color: #0b2a66;
-      letter-spacing: -0.02em;
-    }
-    .report-sub {
-      margin: 3px 0 0;
-      font-size: 10px;
-      color: #475569;
-    }
+    .brand-block { display: flex; align-items: center; gap: 14px; }
+    .brand-block img { height: 42px; width: auto; object-fit: contain; }
+    .report-title { margin: 0; font-size: 15px; font-weight: 800; color: #0b2a66; letter-spacing: -0.02em; }
+    .report-sub { margin: 3px 0 0; font-size: 10px; color: #475569; }
     .meta-right {
       text-align: right;
       font-size: 9.5px;
@@ -321,43 +391,12 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       padding: 7px 12px;
     }
     .meta-right strong { color: #0f172a; }
-    .summary-strip {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 10px;
-      margin-bottom: 14px;
-    }
-    .summary-card {
-      background: #ffffff;
-      border: 1px solid #dbe5f2;
-      border-radius: 14px;
-      padding: 9px 13px;
-    }
-    .summary-label {
-      font-size: 8.5px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: #64748b;
-    }
-    .summary-value {
-      margin-top: 2px;
-      font-size: 13px;
-      font-weight: 800;
-      color: #0042a6;
-      font-variant-numeric: tabular-nums;
-    }
-    .table-card {
-      border: 1px solid #cbd5e1;
-      border-radius: 14px;
-      overflow: hidden;
-      background: #ffffff;
-    }
-    table {
-      width: 100%;
-      border-collapse: separate;
-      border-spacing: 0;
-    }
+    .summary-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .summary-card { background: #ffffff; border: 1px solid #dbe5f2; border-radius: 14px; padding: 9px 13px; }
+    .summary-label { font-size: 8.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; }
+    .summary-value { margin-top: 2px; font-size: 13px; font-weight: 800; color: #0042a6; font-variant-numeric: tabular-nums; }
+    .table-card { border: 1px solid #cbd5e1; border-radius: 14px; overflow: hidden; background: #ffffff; }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; }
     thead { display: table-header-group; }
     tr { page-break-inside: avoid; break-inside: avoid; }
     th {
@@ -373,14 +412,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
     }
     th:first-child { border-top-left-radius: 13px; }
     th:last-child { border-right: none; border-top-right-radius: 13px; }
-    td {
-      padding: 6.5px 8px;
-      border-bottom: 1px solid #e7eef6;
-      border-right: 1px solid #f1f5f9;
-      font-size: 9.5px;
-      color: #1e293b;
-      vertical-align: top;
-    }
+    td { padding: 6.5px 8px; border-bottom: 1px solid #e7eef6; border-right: 1px solid #f1f5f9; font-size: 9.5px; color: #1e293b; vertical-align: top; }
     td:last-child { border-right: none; }
     tbody tr:nth-child(even) td { background: #f8fbff; }
     tbody tr:last-child td { border-bottom: none; }
@@ -397,104 +429,96 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       font-size: 9px;
       color: #64748b;
     }
-    .print-toolbar {
-      position: sticky;
-      top: 0;
-      z-index: 10;
-      background: #0b1936;
-      color: #ffffff;
-      padding: 11px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12px;
-      margin-bottom: 14px;
-    }
-    .print-toolbar button {
-      background: linear-gradient(135deg, #0056d6 0%, #0284c7 100%);
-      color: #fff;
-      border: none;
-      padding: 8px 16px;
-      border-radius: 999px;
-      font-weight: 700;
-      cursor: pointer;
-      font-size: 12px;
-    }
-    .page-wrap { padding: 0 20px 26px; }
-    @media print {
-      .print-toolbar { display: none !important; }
-      .page-wrap { padding: 0 !important; }
-    }
   </style>
 </head>
 <body>
-  <div class="print-toolbar">
-    <div><strong>Pratinjau Laporan PDF</strong> · Pilih <em>Save as PDF / Simpan sebagai PDF</em> pada dialog cetak.</div>
-    <button onclick="window.print()">Download / Simpan PDF</button>
-  </div>
-  <div class="page-wrap">
-    <div class="report-header">
-      <div class="brand-block">
-        <img src="${logoUrl}" alt="BSM" />
-        <div>
-          <h1 class="report-title">${escapeHtml(reportTitle)}</h1>
-          <p class="report-sub">${escapeHtml(companyName)} · ${escapeHtml(appName)}</p>
-        </div>
-      </div>
-      <div class="meta-right">
-        <div>Dicetak: <strong>${escapeHtml(dateLabel)}, ${escapeHtml(timeLabel)} WIB</strong></div>
-        <div>Filter Area: <strong>${escapeHtml(officeName)}</strong></div>
-        <div>Oleh: <strong>${escapeHtml(authUser?.name || 'Admin BSM')}</strong> (${escapeHtml((authUser?.role || 'admin').toUpperCase())})</div>
+  <div class="report-header">
+    <div class="brand-block">
+      <img src="${logoUrl}" alt="Logo" />
+      <div>
+        <h1 class="report-title">${escapeHtml(reportTitle)}</h1>
+        <p class="report-sub">${escapeHtml(meta.companyName)} · ${escapeHtml(meta.appName)}</p>
       </div>
     </div>
-
-    <div class="summary-strip">
-      <div class="summary-card">
-        <div class="summary-label">Total Baris Data</div>
-        <div class="summary-value">${filteredRows.length} Data</div>
-      </div>
-      <div class="summary-card">
-        <div class="summary-label">Area Tercakup</div>
-        <div class="summary-value">${uniqueAreasCount} Area</div>
-      </div>
-      <div class="summary-card">
-        <div class="summary-label">Kolom Ditampilkan</div>
-        <div class="summary-value">${chosenColumns.length} Kolom</div>
-      </div>
-      <div class="summary-card">
-        <div class="summary-label">Format Kertas</div>
-        <div class="summary-value">A4 ${orientation === 'landscape' ? 'Landscape' : 'Portrait'}</div>
-      </div>
-    </div>
-
-    <div class="table-card">
-      <table>
-        <thead><tr>${theadCells}</tr></thead>
-        <tbody>${tbodyRows}</tbody>
-      </table>
-    </div>
-
-    <div class="footer-note">
-      <span>Dokumen ini dihasilkan otomatis oleh sistem ${escapeHtml(appName)} (${escapeHtml(companyName)}).</span>
-      <span>Confidential — Internal HRIS Report</span>
+    <div class="meta-right">
+      <div>Dicetak: <strong>${escapeHtml(meta.printedAt)}</strong></div>
+      <div>Filter Area: <strong>${escapeHtml(meta.officeName)}</strong></div>
+      <div>Oleh: <strong>${escapeHtml(meta.printedBy)}</strong></div>
     </div>
   </div>
-  <script>
-    window.onload = function() {
-      setTimeout(function() { window.print(); }, 350);
-    };
-  </script>
+  <div class="summary-strip">
+    <div class="summary-card"><div class="summary-label">Total Baris Data</div><div class="summary-value">${filteredRows.length} Data</div></div>
+    <div class="summary-card"><div class="summary-label">Area Tercakup</div><div class="summary-value">${meta.uniqueAreasCount} Area</div></div>
+    <div class="summary-card"><div class="summary-label">Kolom Ditampilkan</div><div class="summary-value">${chosenColumns.length} Kolom</div></div>
+    <div class="summary-card"><div class="summary-label">Format Kertas</div><div class="summary-value">${escapeHtml(meta.formatLabel)}</div></div>
+  </div>
+  <div class="table-card">
+    <table>
+      <thead><tr>${theadCells}</tr></thead>
+      <tbody>${tbodyRows}</tbody>
+    </table>
+  </div>
+  <div class="footer-note">
+    <span>Dokumen ini dihasilkan otomatis oleh sistem ${escapeHtml(meta.appName)} (${escapeHtml(meta.companyName)}).</span>
+    <span>Confidential — Internal HRIS Report</span>
+  </div>
 </body>
 </html>`;
 
-    const printWin = window.open('', '_blank', 'width=1120,height=780');
-    if (!printWin) {
-      window.alert('Browser memblokir popup. Izinkan popup untuk mengunduh/mencetak laporan PDF.');
+    // Hidden iframe print (never blocked by popup blockers, waits cleanly for logo image)
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(iframe);
+
+    const cleanup = () => {
+      setPrinting(false);
+      window.setTimeout(() => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      }, 1500);
+    };
+
+    const doc = iframe.contentWindow?.document;
+    if (!doc || !iframe.contentWindow) {
+      cleanup();
+      setErrorMsg('Browser tidak mendukung pratinjau cetak inline.');
       return;
     }
-    printWin.document.open();
-    printWin.document.write(html);
-    printWin.document.close();
+
+    doc.open();
+    doc.write(html);
+    doc.close();
+
+    const triggerPrint = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } catch {
+        setErrorMsg('Gagal membuka dialog cetak browser.');
+      } finally {
+        cleanup();
+      }
+    };
+
+    const img = doc.querySelector('img');
+    if (img && !img.complete) {
+      let fired = false;
+      const runOnce = () => {
+        if (fired) return;
+        fired = true;
+        window.setTimeout(triggerPrint, 120);
+      };
+      img.onload = runOnce;
+      img.onerror = runOnce;
+      window.setTimeout(runOnce, 1200);
+    } else {
+      window.setTimeout(triggerPrint, 180);
+    }
   };
 
   return (
@@ -529,6 +553,13 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+          {errorMsg && (
+            <div className="badge-merah flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
           <div>
             <label className="mb-2 block text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--text-3)' }}>
               1. Pilih Sumber Database
@@ -564,11 +595,11 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
               <input
                 value={reportTitle}
                 onChange={(e) => setReportTitle(e.target.value)}
-                className="fl-input"
+                className="fl-input !rounded-xl"
                 placeholder="Judul laporan pada header PDF"
               />
             </div>
-            <div className="sm:col-span-3">
+            <div className="sm:col-span-6">
               <label className="mb-1 block text-xs font-semibold" style={{ color: 'var(--text-2)' }}>
                 Filter Area / Kantor
               </label>
@@ -576,38 +607,60 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                 value={officeFilter}
                 onChange={setOfficeFilter}
                 searchable
+                className="w-full !rounded-xl !py-2"
+                minWidth={200}
                 options={[
                   { value: 'ALL', label: 'Semua Area' },
                   ...offices.map((o) => ({ value: String(o.id), label: o.nama_area, sublabel: o.kode_kantor })),
                 ]}
               />
             </div>
-            <div className="sm:col-span-3">
+            <div className="sm:col-span-4">
+              <label className="mb-1 block text-xs font-semibold" style={{ color: 'var(--text-2)' }}>
+                Ukuran Kertas
+              </label>
+              <PremiumDropdown
+                value={paperSize}
+                onChange={(v) => setPaperSize((v as 'A4' | 'F4' | 'LETTER') || 'A4')}
+                className="w-full !rounded-xl !py-2"
+                minWidth={140}
+                options={[
+                  { value: 'A4', label: 'A4 (210 × 297 mm)' },
+                  { value: 'F4', label: 'F4 / Folio (215 × 330 mm)' },
+                  { value: 'LETTER', label: 'Letter (216 × 279 mm)' },
+                ]}
+              />
+            </div>
+            <div className="sm:col-span-4">
               <label className="mb-1 block text-xs font-semibold" style={{ color: 'var(--text-2)' }}>
                 Orientasi Kertas
               </label>
               <PremiumDropdown
                 value={orientation}
                 onChange={(v) => setOrientation(v as 'landscape' | 'portrait')}
+                className="w-full !rounded-xl !py-2"
+                minWidth={140}
                 options={[
-                  { value: 'landscape', label: 'A4 Landscape', sublabel: 'Cocok tabel lebar' },
-                  { value: 'portrait', label: 'A4 Portrait', sublabel: 'Cocok 4–6 kolom' },
+                  { value: 'landscape', label: 'Landscape', sublabel: 'Cocok tabel lebar' },
+                  { value: 'portrait', label: 'Portrait', sublabel: 'Cocok 4–6 kolom' },
                 ]}
               />
             </div>
             {dataset === 'active' && (
-              <div className="sm:col-span-6">
+              <div className="sm:col-span-4">
                 <label className="mb-1 block text-xs font-semibold" style={{ color: 'var(--text-2)' }}>
-                  Filter Status Kontrak PKWT
+                  Filter Status Kontrak
                 </label>
                 <PremiumDropdown
                   value={contractFilter}
                   onChange={setContractFilter}
+                  className="w-full !rounded-xl !py-2"
+                  minWidth={160}
                   options={[
-                    { value: 'ALL', label: 'Semua Status Kontrak' },
-                    { value: 'merah', label: 'Kritis / Merah (Segera Habis)' },
-                    { value: 'kuning', label: 'Peringatan / Kuning' },
-                    { value: 'hijau', label: 'Aman / Hijau' },
+                    { value: 'ALL', label: 'Semua Status' },
+                    { value: 'merah', label: 'Kritis (< 7 Hari)' },
+                    { value: 'kuning', label: 'Peringatan (7–30 Hari)' },
+                    { value: 'hijau', label: 'Aman (> 30 Hari)' },
                   ]}
                 />
               </div>
@@ -687,18 +740,29 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
             Siap cetak <strong className="font-mono-num" style={{ color: 'var(--text)' }}>{filteredRows.length}</strong> baris data ·{' '}
             <strong className="font-mono-num" style={{ color: 'var(--brand-blue)' }}>{chosenColumns.length}</strong> kolom terpilih
           </div>
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={onClose} className="fl-btn fl-btn-secondary !rounded-xl">
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={onClose} className="fl-btn fl-btn-ghost !rounded-xl">
               Tutup
             </button>
             <button
               type="button"
-              onClick={handleGeneratePdf}
-              disabled={chosenColumns.length === 0}
-              className="fl-btn fl-btn-primary !rounded-xl"
+              onClick={handlePrintReport}
+              disabled={chosenColumns.length === 0 || printing || downloading}
+              className="fl-btn fl-btn-secondary !rounded-xl"
+              title="Buka dialog cetak untuk memilih printer & kertas"
             >
-              <Printer className="h-4 w-4" />
-              Download / Cetak Laporan PDF
+              {printing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}
+              {printing ? 'Menyiapkan...' : 'Cetak / Print'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDownloadPdf()}
+              disabled={chosenColumns.length === 0 || downloading || printing}
+              className="fl-btn fl-btn-primary !rounded-xl"
+              title="Unduh langsung file .pdf ke perangkat Anda"
+            >
+              {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              {downloading ? 'Membuat PDF...' : 'Unduh PDF (.pdf)'}
             </button>
           </div>
         </div>

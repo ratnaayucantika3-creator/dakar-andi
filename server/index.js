@@ -19,7 +19,14 @@ import {
   verifyPassword,
 } from './db.js';
 import { buildPkwtDocxBuffer } from './pkwt-docx.js';
-import { getSupabaseConfig, getSupabaseStatus, syncAllToSupabase, syncTableInBackground } from './supabase.js';
+import { buildReportPdfBuffer } from './report-pdf.js';
+import {
+  deleteFromSupabaseInBackground,
+  getSupabaseConfig,
+  getSupabaseStatus,
+  syncAllToSupabase,
+  syncTableInBackground,
+} from './supabase.js';
 
 dotenv.config();
 
@@ -45,6 +52,7 @@ function broadcastRealtime(eventName, payload) {
 function recordAndBroadcast(entry) {
   const saved = logActivity(entry);
   broadcastRealtime('activity', { activity: saved, timestamp: new Date().toISOString() });
+  syncTableInBackground(db, 'activity_logs', 'id');
   return saved;
 }
 
@@ -487,6 +495,7 @@ app.delete('/api/users/:id', requireMaster, (req, res) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!target) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  deleteFromSupabaseInBackground('users', 'email', target.email);
   recordAndBroadcast({
     event_type: 'user_deleted',
     entity_type: 'user',
@@ -525,6 +534,7 @@ app.post('/api/positions', (req, res) => {
       summary: `Master Jabatan ditambahkan: ${created.nama_jabatan}`,
       details: created.departemen,
     });
+    syncTableInBackground(db, 'positions', 'id');
     res.status(201).json(created);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -542,6 +552,7 @@ app.put('/api/positions/:id', (req, res) => {
     if (!nama) return res.status(400).json({ error: 'Nama jabatan wajib diisi.' });
     const info = db.prepare('UPDATE positions SET nama_jabatan = ?, departemen = ? WHERE id = ?').run(nama, dept, id);
     if (info.changes === 0) return res.status(404).json({ error: 'Jabatan tidak ditemukan.' });
+    syncTableInBackground(db, 'positions', 'id');
     res.json(db.prepare('SELECT * FROM positions WHERE id = ?').get(id));
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -555,6 +566,7 @@ app.delete('/api/positions/:id', (req, res) => {
   try {
     const id = Number(req.params.id);
     db.prepare('DELETE FROM positions WHERE id = ?').run(id);
+    deleteFromSupabaseInBackground('positions', 'id', id);
     res.json({ deleted: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -583,6 +595,7 @@ app.post('/api/religions', (req, res) => {
       employee_nib: 'AGAMA',
       summary: `Master Agama ditambahkan: ${created.nama_agama}`,
     });
+    syncTableInBackground(db, 'religions', 'id');
     res.status(201).json(created);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -599,6 +612,7 @@ app.put('/api/religions/:id', (req, res) => {
     if (!nama) return res.status(400).json({ error: 'Nama agama wajib diisi.' });
     const info = db.prepare('UPDATE religions SET nama_agama = ? WHERE id = ?').run(nama, id);
     if (info.changes === 0) return res.status(404).json({ error: 'Data agama tidak ditemukan.' });
+    syncTableInBackground(db, 'religions', 'id');
     res.json(db.prepare('SELECT * FROM religions WHERE id = ?').get(id));
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -612,6 +626,7 @@ app.delete('/api/religions/:id', (req, res) => {
   try {
     const id = Number(req.params.id);
     db.prepare('DELETE FROM religions WHERE id = ?').run(id);
+    deleteFromSupabaseInBackground('religions', 'id', id);
     res.json({ deleted: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -926,6 +941,7 @@ app.post('/api/offices', (req, res) => {
       summary: `Kantor area baru ditambahkan: ${created.nama_area} (${created.kode_kantor})`,
       details: `${created.nama_kantor} · Kacab: ${created.nama_pimpinan}`,
     });
+    syncTableInBackground(db, 'offices', 'id');
     res.status(201).json(created);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -1010,6 +1026,7 @@ app.put('/api/offices/:id', (req, res) => {
       summary: `Data kantor diperbarui: ${updatedOffice.nama_area}`,
       details: `Pimpinan: ${updatedOffice.nama_pimpinan}`,
     });
+    syncTableInBackground(db, 'offices', 'id');
     res.json(updatedOffice);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1025,6 +1042,7 @@ app.delete('/api/offices/:id', (req, res) => {
     }
     const targetOffice = db.prepare('SELECT * FROM offices WHERE id = ?').get(id);
     db.prepare('DELETE FROM offices WHERE id = ?').run(id);
+    deleteFromSupabaseInBackground('offices', 'id', id);
     if (targetOffice) {
       recordAndBroadcast({
         event_type: 'office_deleted',
@@ -1088,6 +1106,9 @@ app.get('/api/employees/:id', (req, res) => {
     const id = Number(req.params.id);
     const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
     if (!emp) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
+    syncTableInBackground(db, 'resignations', 'employee_id');
+    syncTableInBackground(db, 'resignation_history', 'id');
+
     const office = db.prepare('SELECT * FROM offices WHERE id = ?').get(emp.office_id);
     const pkwts = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(id);
     const resign = db.prepare('SELECT * FROM resignations WHERE employee_id = ?').get(id);
@@ -1182,6 +1203,8 @@ app.post('/api/employees', (req, res) => {
       summary: `Karyawan baru ditambahkan: ${created.nama_karyawan}`,
       details: `${created.jabatan} · ${office.nama_area} · PKWT 1 (${durasi} bln)`,
     });
+    syncTableInBackground(db, 'employees', 'id');
+    syncTableInBackground(db, 'pkwt_contracts', 'id');
     res.status(201).json(hydrateEmployeeRow(created, pkwts, office, null, []));
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -1237,6 +1260,9 @@ app.put('/api/employees/:id', (req, res) => {
     if (info.changes === 0) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
 
     const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
+    syncTableInBackground(db, 'resignations', 'employee_id');
+    syncTableInBackground(db, 'resignation_history', 'id');
+
     const office = db.prepare('SELECT * FROM offices WHERE id = ?').get(emp.office_id);
     const pkwts = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(id);
     const resign = db.prepare('SELECT * FROM resignations WHERE employee_id = ?').get(id);
@@ -1256,6 +1282,7 @@ app.put('/api/employees/:id', (req, res) => {
       summary: `Data karyawan diperbarui: ${emp.nama_karyawan}`,
       details: changes.length > 0 ? changes.join(' · ') : `${emp.jabatan} · ${office?.nama_area || ''}`,
     });
+    syncTableInBackground(db, 'employees', 'id');
     res.json(hydrateEmployeeRow(emp, pkwts, office, resign, history));
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -1271,6 +1298,7 @@ app.delete('/api/employees/:id', (req, res) => {
     const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
     if (!emp) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
     db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+    deleteFromSupabaseInBackground('employees', 'id', id);
     recordAndBroadcast({
       event_type: 'employee_deleted',
       entity_type: 'employee',
@@ -1291,6 +1319,9 @@ app.post('/api/employees/:id/pkwt', (req, res) => {
     const employeeId = Number(req.params.id);
     const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(employeeId);
     if (!emp) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
+    syncTableInBackground(db, 'resignations', 'employee_id');
+    syncTableInBackground(db, 'resignation_history', 'id');
+
     const office = db.prepare('SELECT * FROM offices WHERE id = ?').get(emp.office_id);
 
     const last = db.prepare('SELECT MAX(pkwt_ke) AS max_ke FROM pkwt_contracts WHERE employee_id = ?').get(employeeId);
@@ -1340,6 +1371,7 @@ app.post('/api/employees/:id/pkwt', (req, res) => {
       summary: `Perpanjangan PKWT ${nextKe}: ${emp.nama_karyawan}`,
       details: `No. ${noSurat} · ${tanggal_mulai} s.d. ${endIso} (${durasi} bln)`,
     });
+    syncTableInBackground(db, 'pkwt_contracts', 'id');
 
     res.status(201).json({
       pkwt: createdPkwt,
@@ -1381,6 +1413,7 @@ app.put('/api/pkwt/:pkwtId', (req, res) => {
       summary: `Kontrak PKWT ${updatedPkwt.pkwt_ke} diperbarui: ${emp?.nama_karyawan || ''}`,
       details: `${updatedPkwt.nomor_surat} · ${updatedPkwt.tanggal_mulai} s.d. ${updatedPkwt.tanggal_selesai}`,
     });
+    syncTableInBackground(db, 'pkwt_contracts', 'id');
     res.json(updatedPkwt);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1397,6 +1430,7 @@ app.delete('/api/pkwt/:pkwtId', (req, res) => {
     }
     const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(target.employee_id);
     db.prepare('DELETE FROM pkwt_contracts WHERE id = ?').run(pkwtId);
+    deleteFromSupabaseInBackground('pkwt_contracts', 'id', pkwtId);
     recordAndBroadcast({
       event_type: 'pkwt_deleted',
       entity_type: 'pkwt',
@@ -1471,6 +1505,10 @@ app.post('/api/employees/resign', (req, res) => {
       });
     }
 
+    syncTableInBackground(db, 'employees', 'id');
+    syncTableInBackground(db, 'resignations', 'employee_id');
+    syncTableInBackground(db, 'resignation_history', 'id');
+
     res.json({ processed: processedEmps.length, kategori_keluar: kategori, tanggal_resign: tgl });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1527,6 +1565,9 @@ app.put('/api/resignations/:employeeId', (req, res) => {
       summary: `Data karyawan keluar diperbarui: ${emp.nama_karyawan}`,
       details: `${kategori} · Tgl ${tgl}${alasanStr ? ` · ${alasanStr}` : ''}`,
     });
+
+    syncTableInBackground(db, 'resignations', 'employee_id');
+    syncTableInBackground(db, 'resignation_history', 'id');
 
     const office = db.prepare('SELECT * FROM offices WHERE id = ?').get(emp.office_id);
     const pkwts = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(employeeId);
@@ -1593,6 +1634,10 @@ app.post('/api/employees/:id/restore', (req, res) => {
       summary: `Status keluar dibatalkan — karyawan kembali aktif: ${emp.nama_karyawan}`,
       details: `${emp.nib} · ${alasanPembatalan}`,
     });
+
+    syncTableInBackground(db, 'employees', 'id');
+    syncTableInBackground(db, 'resignation_history', 'id');
+    deleteFromSupabaseInBackground('resignations', 'employee_id', id);
 
     res.json({ restored: true, employee_id: id, nib: emp.nib });
   } catch (err) {
@@ -1682,6 +1727,29 @@ app.get('/api/export/employees.csv', (req, res) => {
     res.send(csv);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/reports/pdf', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!Array.isArray(body.columns) || body.columns.length === 0) {
+      return res.status(400).json({ error: 'Pilih minimal 1 kolom untuk membuat laporan PDF.' });
+    }
+    const buf = await buildReportPdfBuffer(body);
+    const safeTitle = String(body.title || 'Laporan_Database')
+      .replace(/[^A-Za-z0-9\-_ ]+/g, '')
+      .trim()
+      .replace(/\s+/g, '_')
+      .slice(0, 60) || 'Laporan_Database';
+    const fileName = `${safeTitle}_${new Date().toISOString().slice(0, 10)}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', String(buf.length));
+    res.send(buf);
+  } catch (err) {
+    console.error('PDF report error:', err);
+    res.status(500).json({ error: err.message || 'Gagal membuat file PDF.' });
   }
 });
 

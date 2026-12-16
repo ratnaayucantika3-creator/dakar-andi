@@ -1084,6 +1084,7 @@ export function App() {
         settings={settings}
         authUser={authUser}
         onClose={() => setPdfReportOpen(false)}
+        onNotify={(msg, type) => notify(msg, type)}
       />
 
       <ExtendPkwtModal

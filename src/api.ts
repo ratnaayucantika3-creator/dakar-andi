@@ -358,4 +358,29 @@ export const api = {
     if (token) qs.set('token', token);
     return `${API_BASE}/export/employees.csv?${qs.toString()}`;
   },
+  async downloadReportPdf(payload: Record<string, unknown>): Promise<{ blob: Blob; filename: string }> {
+    const token = getAuthToken();
+    const res = await fetch(`${API_BASE}/reports/pdf`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `Gagal membuat PDF (${res.status})`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+      }
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = /filename="([^"]+)"/.exec(cd);
+    const filename = match ? match[1] : `Laporan_Database_${new Date().toISOString().slice(0, 10)}.pdf`;
+    const blob = await res.blob();
+    return { blob, filename };
+  },
 };

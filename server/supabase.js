@@ -33,23 +33,11 @@ function buildHeaders(extra = {}) {
   const { secretKey } = getSupabaseConfig();
   return {
     apikey: secretKey,
+    Authorization: `Bearer ${secretKey}`,
     'Content-Type': 'application/json',
     ...extra,
   };
 }
-
-export const SUPABASE_SETUP_SQL = `-- Jalankan di Supabase SQL Editor untuk mengaktifkan tabel Pengaturan & izin sinkronisasi
-CREATE TABLE IF NOT EXISTS public.app_settings (
-  setting_key   VARCHAR(80) PRIMARY KEY,
-  setting_value TEXT NOT NULL DEFAULT '',
-  updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-GRANT USAGE ON SCHEMA public TO service_role, authenticated, anon;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO service_role;`;
 
 export async function getSupabaseStatus() {
   const cfg = getSupabaseConfig();
@@ -64,7 +52,6 @@ export async function getSupabaseStatus() {
       tables: [],
       needsGrant: false,
       missingTables: SUPABASE_TABLES,
-      setupSql: SUPABASE_SETUP_SQL,
       message: 'SUPABASE_URL / SUPABASE_SECRET_KEY belum diisi di .env.',
     };
   }
@@ -82,7 +69,6 @@ export async function getSupabaseStatus() {
         tables: [],
         needsGrant: false,
         missingTables: [],
-        setupSql: SUPABASE_SETUP_SQL,
         message: `Gagal menghubungi Supabase REST API (HTTP ${ping.status}).`,
       };
     }
@@ -123,11 +109,10 @@ export async function getSupabaseStatus() {
       tables: tableChecks,
       needsGrant,
       missingTables,
-      setupSql: SUPABASE_SETUP_SQL,
       message: ready
-        ? 'Terhubung penuh ke Supabase Cloud (seluruh 7 tabel siap sinkronisasi).'
+        ? `Terhubung penuh ke Supabase Cloud (seluruh ${SUPABASE_TABLES.length} tabel siap sinkronisasi).`
         : needsGrant
-        ? 'Terhubung ke Supabase, namun role service_role membutuhkan GRANT akses tabel (salin & jalankan SQL setup di Supabase).'
+        ? 'Terhubung ke Supabase, namun role service_role membutuhkan GRANT akses tabel.'
         : `Terhubung ke Supabase, namun tabel belum tersedia: ${missingTables.join(', ')}.`,
     };
   } catch (err) {
@@ -141,7 +126,6 @@ export async function getSupabaseStatus() {
       tables: [],
       needsGrant: false,
       missingTables: [],
-      setupSql: SUPABASE_SETUP_SQL,
       message: `Koneksi Supabase error: ${err.message}`,
     };
   }
@@ -150,28 +134,64 @@ export async function getSupabaseStatus() {
 async function upsertTableRows(tableName, rows, conflictCol) {
   if (!rows || rows.length === 0) return { table: tableName, synced: 0, skipped: false };
   const { url } = getSupabaseConfig();
-  const r = await fetch(`${url}/rest/v1/${tableName}?on_conflict=${encodeURIComponent(conflictCol)}`, {
-    method: 'POST',
-    headers: buildHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
-    body: JSON.stringify(rows),
+  const chunkSize = 50;
+  let total = 0;
+
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const batch = rows.slice(i, i + chunkSize);
+    const r = await fetch(`${url}/rest/v1/${tableName}?on_conflict=${encodeURIComponent(conflictCol)}`, {
+      method: 'POST',
+      headers: buildHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+      body: JSON.stringify(batch),
+    });
+    if (!r.ok) {
+      const errText = await r.text();
+      throw new Error(`Tabel ${tableName} gagal sync batch ${i} (HTTP ${r.status}): ${errText.slice(0, 220)}`);
+    }
+    total += batch.length;
+  }
+
+  return { table: tableName, synced: total, skipped: false };
+}
+
+async function clearSupabaseTable(tableName, filterExpr) {
+  const { url } = getSupabaseConfig();
+  const r = await fetch(`${url}/rest/v1/${tableName}?${filterExpr}`, {
+    method: 'DELETE',
+    headers: buildHeaders({ Prefer: 'return=minimal' }),
   });
   if (!r.ok) {
     const errText = await r.text();
-    throw new Error(`Tabel ${tableName} gagal sync (HTTP ${r.status}): ${errText.slice(0, 160)}`);
+    throw new Error(`Gagal membersihkan tabel ${tableName} (HTTP ${r.status}): ${errText.slice(0, 200)}`);
   }
-  return { table: tableName, synced: rows.length, skipped: false };
 }
 
-export async function syncAllToSupabase(db) {
+export async function syncAllToSupabase(db, { replaceOldData = false } = {}) {
   const cfg = getSupabaseConfig();
   if (!cfg.configured) {
     throw new Error('Konfigurasi Supabase belum tersedia di .env.');
   }
 
+  if (replaceOldData) {
+    const clearOrder = [
+      { table: 'activity_logs', filter: 'id=gte.0' },
+      { table: 'resignation_history', filter: 'id=gte.0' },
+      { table: 'resignations', filter: 'id=gte.0' },
+      { table: 'pkwt_contracts', filter: 'id=gte.0' },
+      { table: 'employees', filter: 'id=gte.0' },
+      { table: 'offices', filter: 'id=gte.0' },
+      { table: 'positions', filter: 'id=gte.0' },
+      { table: 'religions', filter: 'id=gte.0' },
+    ];
+    for (const item of clearOrder) {
+      await clearSupabaseTable(item.table, item.filter);
+    }
+  }
+
   const order = [
     { table: 'app_settings', conflict: 'setting_key' },
-    { table: 'positions', conflict: 'nama_jabatan' },
-    { table: 'religions', conflict: 'nama_agama' },
+    { table: 'positions', conflict: 'id' },
+    { table: 'religions', conflict: 'id' },
     { table: 'offices', conflict: 'id' },
     { table: 'employees', conflict: 'id' },
     { table: 'pkwt_contracts', conflict: 'id' },
@@ -200,7 +220,28 @@ export function syncTableInBackground(db, tableName, conflictCol = 'id') {
     try {
       const rows = db.prepare(`SELECT * FROM ${tableName}`).all();
       await upsertTableRows(tableName, rows, conflictCol);
-    } catch {
+    } catch (err) {
+      console.error(`[Supabase auto-sync ${tableName}]`, err?.message || err);
+    }
+  });
+}
+
+export function deleteFromSupabaseInBackground(tableName, column, value) {
+  const cfg = getSupabaseConfig();
+  if (!cfg.configured || value === undefined || value === null) return;
+  setImmediate(async () => {
+    try {
+      const { url } = getSupabaseConfig();
+      const r = await fetch(`${url}/rest/v1/${tableName}?${encodeURIComponent(column)}=eq.${encodeURIComponent(String(value))}`, {
+        method: 'DELETE',
+        headers: buildHeaders({ Prefer: 'return=minimal' }),
+      });
+      if (!r.ok) {
+        const errText = await r.text();
+        console.error(`[Supabase delete ${tableName}] HTTP ${r.status}:`, errText.slice(0, 160));
+      }
+    } catch (err) {
+      console.error(`[Supabase delete ${tableName}]`, err?.message || err);
     }
   });
 }
