@@ -291,7 +291,11 @@ export const api = {
     return request<ActivityLog[]>(`/activities?${qs.toString()}`);
   },
   getEventsStreamUrl() {
-    return `${API_BASE}/events`;
+    const token = getAuthToken();
+    const qs = new URLSearchParams();
+    if (token) qs.set('token', token);
+    const q = qs.toString();
+    return `${API_BASE}/events${q ? `?${q}` : ''}`;
   },
 
   processResign(payload: {
@@ -335,15 +339,23 @@ export const api = {
     if (signer?.jabatan) qs.set('p1_jabatan', signer.jabatan);
     if (signer?.alamat) qs.set('p1_alamat', signer.alamat);
     if (font) qs.set('font', font);
+    const token = getAuthToken();
+    if (token) qs.set('token', token);
     const q = qs.toString();
     return `${API_BASE}/pkwt/${pkwtId}/download${q ? `?${q}` : ''}`;
   },
   getLatestPkwtDownloadUrl(employeeId: number) {
-    return `${API_BASE}/employees/${employeeId}/pkwt-latest/download`;
+    const token = getAuthToken();
+    const qs = new URLSearchParams();
+    if (token) qs.set('token', token);
+    const q = qs.toString();
+    return `${API_BASE}/employees/${employeeId}/pkwt-latest/download${q ? `?${q}` : ''}`;
   },
   getExportCsvUrl(status: 'aktif' | 'keluar' | 'all', officeId?: number | null) {
     const qs = new URLSearchParams({ status });
     if (officeId) qs.set('office_id', String(officeId));
+    const token = getAuthToken();
+    if (token) qs.set('token', token);
     return `${API_BASE}/export/employees.csv?${qs.toString()}`;
   },
 };
