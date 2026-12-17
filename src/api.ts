@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AuthMeta,
   AuthUser,
+  BootstrapPayload,
   DashboardData,
   Employee,
   ExitCategory,
@@ -13,6 +14,8 @@ import type {
   PkwtSignerConfig,
   PositionItem,
   ReligionItem,
+  TransactionLogItem,
+  TransactionStorageStatus,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api';
@@ -66,6 +69,11 @@ export const api = {
   getHealth() {
     return request<{
       status: string;
+      runtime?: 'local-sqlite' | 'cloudflare-pages' | string;
+      syncVersion?: number;
+      realtimeEnabled?: boolean;
+      supabaseUrl?: string;
+      supabasePublishableKey?: string;
       pkwtDefaults?: {
         pihak1Nama: string;
         pihak1Jabatan: string;
@@ -76,6 +84,72 @@ export const api = {
         defaultUangMakan: number;
       };
     }>('/health');
+  },
+
+  async checkSyncVersion(etag?: string): Promise<
+    | { changed: false; etag: string }
+    | { changed: true; version: number; etag: string; lastTable: string; updatedAt: string; runtime: string }
+  > {
+    const token = getAuthToken();
+    const res = await fetch(`${API_BASE}/sync/version`, {
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(etag ? { 'If-None-Match': etag } : {}),
+      },
+    });
+    if (res.status === 304) {
+      return { changed: false, etag: res.headers.get('etag') || etag || '' };
+    }
+    if (!res.ok) {
+      throw new Error(`Sync check failed (${res.status})`);
+    }
+    const data = await res.json();
+    return {
+      changed: true,
+      version: data.version,
+      etag: res.headers.get('etag') || data.etag || `"bsm-v${data.version}"`,
+      lastTable: data.lastTable,
+      updatedAt: data.updatedAt,
+      runtime: data.runtime || 'local-sqlite',
+    };
+  },
+
+  async getBootstrap(
+    officeId?: number | null,
+    months = 12,
+    etag?: string
+  ): Promise<{ notModified: true; etag: string } | { notModified: false; etag: string; data: BootstrapPayload }> {
+    const token = getAuthToken();
+    const qs = new URLSearchParams();
+    if (officeId) qs.set('office_id', String(officeId));
+    qs.set('months', String(months));
+    const res = await fetch(`${API_BASE}/bootstrap?${qs.toString()}`, {
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(etag ? { 'If-None-Match': etag } : {}),
+      },
+    });
+    if (res.status === 304) {
+      return { notModified: true, etag: res.headers.get('etag') || etag || '' };
+    }
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok) {
+      let msg = `Bootstrap failed (${res.status})`;
+      if (contentType.includes('application/json')) {
+        try {
+          const err = await res.json();
+          if (err?.error) msg = err.error;
+        } catch {
+        }
+      }
+      throw new Error(msg);
+    }
+    const data: BootstrapPayload = await res.json();
+    return {
+      notModified: false,
+      etag: res.headers.get('etag') || data.etag || '',
+      data,
+    };
   },
 
   getAllPkwt(params?: { search?: string; office_id?: number | null }) {
@@ -217,6 +291,40 @@ export const api = {
   },
   logout() {
     return request<{ loggedOut: boolean }>('/auth/logout', { method: 'POST' });
+  },
+  verifyScreenLock(password: string) {
+    return request<{ unlocked: boolean; user: AuthUser }>('/auth/verify-lock', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+  },
+  getTransactions(limit = 60, entityType = 'all') {
+    const qs = new URLSearchParams({ limit: String(limit), entity_type: entityType });
+    return request<{ items: TransactionLogItem[]; storage: TransactionStorageStatus }>(`/transactions?${qs.toString()}`);
+  },
+  rollbackTransaction(txId: string) {
+    return request<{ rolledBack: boolean; tx_id: string; summary: string }>(`/transactions/${encodeURIComponent(txId)}/rollback`, {
+      method: 'POST',
+    });
+  },
+  runTransactionBackup(force = true) {
+    return request<{
+      backedUp: boolean;
+      filename?: string;
+      archivedCount?: number;
+      prunedCount?: number;
+      backupDoc?: unknown;
+      status: TransactionStorageStatus;
+    }>('/transactions/backup', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    });
+  },
+  getTransactionBackupDownloadUrl(filename: string) {
+    const token = getAuthToken();
+    const qs = new URLSearchParams();
+    if (token) qs.set('token', token);
+    return `${API_BASE}/transactions/backups/${encodeURIComponent(filename)}?${qs.toString()}`;
   },
 
   getUsers() {

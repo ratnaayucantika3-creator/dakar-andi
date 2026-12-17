@@ -10,6 +10,7 @@ import {
   Download,
   FileText,
   LayoutDashboard,
+  Lock,
   LogOut,
   Menu,
   Moon,
@@ -20,10 +21,12 @@ import {
   Shield,
   ShieldCheck,
   Sun,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
 import { api, getAuthToken, setAuthToken } from './api';
+import { AutocompleteCombobox, type ComboboxOption } from './components/AutocompleteCombobox';
 import { CetakPkwtView } from './components/CetakPkwtView';
 import { DashboardView } from './components/DashboardView';
 import {
@@ -149,7 +152,23 @@ export function App() {
   const [pdfReportOpen, setPdfReportOpen] = useState(false);
   const [pdfReportDataset, setPdfReportDataset] = useState<PdfReportDataset>('active');
 
+  const [globalQuery, setGlobalQuery] = useState('');
+  const [screenLocked, setScreenLocked] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('bsm_screen_locked') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [unlockError, setUnlockError] = useState('');
+
   const reqIdRef = useRef(0);
+  const bootstrapEtagRef = useRef<string>('');
+  const versionEtagRef = useRef<string>('');
+  const lastSyncCheckRef = useRef<number>(0);
+  const [runtimeMode, setRuntimeMode] = useState<'local-sqlite' | 'cloudflare-pages'>('local-sqlite');
 
   const notify = useCallback((text: string, type: 'ok' | 'err' = 'ok', title?: string) => {
     const id = Date.now();
@@ -218,37 +237,40 @@ export function App() {
   }, [theme]);
 
   const refreshAll = useCallback(
-    async (silent = false) => {
+    async (silent = false, force = false) => {
       if (!authUser) return;
       const currentReq = ++reqIdRef.current;
       if (!silent) setSyncing(true);
       try {
-        const [officeData, allEmpData, allPkwtData, dashData, actData, settingsData, positionsData, religionsData] = await Promise.all([
-          api.getOffices(),
-          api.getEmployees({ status: 'all' }),
-          api.getAllPkwt(),
-          api.getDashboard(selectedOfficeId, monthsRange),
-          api.getActivities(40),
-          api.getSettings(),
-          api.getPositions(),
-          api.getReligions(),
-        ]);
+        const res = await api.getBootstrap(
+          selectedOfficeId,
+          monthsRange,
+          force ? undefined : bootstrapEtagRef.current || undefined
+        );
         if (currentReq !== reqIdRef.current) return;
 
-        setOffices(officeData);
-        setEmployees(allEmpData);
-        setPkwtList(allPkwtData);
-        setDashboard(dashData);
-        setActivities(actData);
-        setSettings(settingsData);
-        setPositions(positionsData);
-        setReligions(religionsData);
-        setSigner({
-          nama: settingsData.pihak1_nama,
-          jabatan: settingsData.pihak1_jabatan,
-          alamat: settingsData.pihak1_alamat,
-        });
-        setLastUpdated(new Date());
+        if (!res.notModified) {
+          bootstrapEtagRef.current = res.etag;
+          versionEtagRef.current = `"bsm-v${res.data.syncVersion}"`;
+          if (res.data.runtime === 'cloudflare-pages' || res.data.runtime === 'local-sqlite') {
+            setRuntimeMode(res.data.runtime);
+          }
+          setOffices(res.data.offices);
+          setEmployees(res.data.employees);
+          setPkwtList(res.data.pkwts);
+          setDashboard(res.data.dashboard);
+          setActivities(res.data.activities);
+          setSettings(res.data.settings);
+          setPositions(res.data.positions);
+          setReligions(res.data.religions);
+          setSigner({
+            nama: res.data.settings.pihak1_nama,
+            jabatan: res.data.settings.pihak1_jabatan,
+            alamat: res.data.settings.pihak1_alamat,
+          });
+          setLastUpdated(new Date());
+        }
+        setConnectionState('connected');
       } catch (err: unknown) {
         if (currentReq !== reqIdRef.current) return;
         setConnectionState('disconnected');
@@ -265,71 +287,153 @@ export function App() {
 
   useEffect(() => {
     if (authUser) {
-      refreshAll();
+      refreshAll(false, true);
     }
   }, [authUser, refreshAll]);
 
   const refreshRef = useRef(refreshAll);
   refreshRef.current = refreshAll;
 
+  const checkForRemoteChanges = useCallback(async () => {
+    if (!authUser || document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now - lastSyncCheckRef.current < 12000) return;
+    lastSyncCheckRef.current = now;
+    try {
+      const status = await api.checkSyncVersion(versionEtagRef.current || undefined);
+      setConnectionState('connected');
+      if (status.changed) {
+        versionEtagRef.current = status.etag;
+        await refreshRef.current(true, true);
+      }
+    } catch {
+      if (!navigator.onLine) setConnectionState('disconnected');
+    }
+  }, [authUser]);
+
   useEffect(() => {
     if (!authUser) return;
     let es: EventSource | null = null;
+    let ws: WebSocket | null = null;
+    let wsHb: number | null = null;
     let syncTimer: number | null = null;
+    let cancelled = false;
 
-    try {
-      es = new EventSource(api.getEventsStreamUrl());
+    const triggerDebouncedRefresh = () => {
+      if (syncTimer !== null) window.clearTimeout(syncTimer);
+      syncTimer = window.setTimeout(() => {
+        refreshRef.current(true, true);
+      }, 220);
+    };
 
-      es.addEventListener('open', () => {
-        setConnectionState('connected');
-      });
-
-      es.addEventListener('connected', () => {
-        setConnectionState('connected');
-        setLastUpdated(new Date());
-      });
-
-      es.addEventListener('heartbeat', () => {
-        setConnectionState('connected');
-      });
-
-      es.addEventListener('activity', (ev) => {
-        try {
-          const parsed = JSON.parse((ev as MessageEvent).data);
-          if (parsed?.activity) {
-            setActivities((prev) => {
-              if (prev.some((a) => a.id === parsed.activity.id)) return prev;
-              return [parsed.activity, ...prev].slice(0, 50);
-            });
-          }
-          setLastUpdated(new Date());
-          if (syncTimer !== null) window.clearTimeout(syncTimer);
-          syncTimer = window.setTimeout(() => {
-            refreshRef.current(true);
-          }, 220);
-        } catch {
+    const startSyncTransport = async () => {
+      try {
+        const health = await api.getHealth();
+        if (cancelled) return;
+        const runtime = health.runtime === 'cloudflare-pages' ? 'cloudflare-pages' : 'local-sqlite';
+        setRuntimeMode(runtime);
+        if (health.syncVersion) {
+          versionEtagRef.current = `"bsm-v${health.syncVersion}"`;
         }
-      });
 
-      es.onerror = () => {
+        if (runtime === 'local-sqlite') {
+          es = new EventSource(api.getEventsStreamUrl());
+          es.addEventListener('open', () => setConnectionState('connected'));
+          es.addEventListener('connected', () => {
+            setConnectionState('connected');
+            setLastUpdated(new Date());
+          });
+          es.addEventListener('heartbeat', () => setConnectionState('connected'));
+          es.addEventListener('activity', (ev) => {
+            try {
+              const parsed = JSON.parse((ev as MessageEvent).data);
+              if (parsed?.activity) {
+                setActivities((prev) => {
+                  if (prev.some((a) => a.id === parsed.activity.id)) return prev;
+                  return [parsed.activity, ...prev].slice(0, 50);
+                });
+              }
+              setLastUpdated(new Date());
+              triggerDebouncedRefresh();
+            } catch {
+            }
+          });
+          es.onerror = () => setConnectionState(navigator.onLine ? 'reconnecting' : 'disconnected');
+        } else {
+          // Cloudflare Pages mode: zero polling loop! Only listen to Supabase Realtime Broadcast + ETag on focus
+          setConnectionState('connected');
+          if (health.realtimeEnabled && health.supabaseUrl && health.supabasePublishableKey) {
+            const wsUrl = `${health.supabaseUrl.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(
+              health.supabasePublishableKey
+            )}&vsn=1.0.0`;
+            ws = new WebSocket(wsUrl);
+            let refId = 1;
+            ws.onopen = () => {
+              ws?.send(
+                JSON.stringify({
+                  topic: 'realtime:bsm-hris-sync',
+                  event: 'phx_join',
+                  payload: { config: { broadcast: { self: false } } },
+                  ref: String(refId++),
+                })
+              );
+              setConnectionState('connected');
+              wsHb = window.setInterval(() => {
+                if (ws?.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(refId++) }));
+                }
+              }, 25000);
+            };
+            ws.onmessage = (msg) => {
+              try {
+                const pkt = JSON.parse(msg.data);
+                if (pkt?.event === 'broadcast' && pkt?.payload?.event === 'db_change') {
+                  triggerDebouncedRefresh();
+                }
+              } catch {
+              }
+            };
+            ws.onclose = () => {
+              if (!cancelled) setConnectionState(navigator.onLine ? 'connected' : 'disconnected');
+            };
+          }
+        }
+      } catch {
         setConnectionState(navigator.onLine ? 'reconnecting' : 'disconnected');
-      };
-    } catch {
-      setConnectionState('disconnected');
-    }
+      }
+    };
 
+    void startSyncTransport();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForRemoteChanges();
+      }
+    };
+    const onFocus = () => void checkForRemoteChanges();
     const onOffline = () => setConnectionState('disconnected');
-    const onOnline = () => setConnectionState('reconnecting');
+    const onOnline = () => {
+      setConnectionState('reconnecting');
+      void checkForRemoteChanges();
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
 
     return () => {
+      cancelled = true;
       if (syncTimer !== null) window.clearTimeout(syncTimer);
+      if (wsHb !== null) window.clearInterval(wsHb);
       if (es) es.close();
+      if (ws) ws.close();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
     };
-  }, [authUser]);
+  }, [authUser, checkForRemoteChanges]);
 
   useEffect(() => {
     if (detailEmp) {
@@ -347,6 +451,119 @@ export function App() {
   const criticalCount = activeEmployees.filter((e) => e.status_sisa_kontrak === 'merah').length;
   const warningCount = activeEmployees.filter((e) => e.status_sisa_kontrak === 'kuning').length;
   const selectedOffice = offices.find((o) => o.id === selectedOfficeId) || null;
+
+  const lockWebsite = useCallback(() => {
+    setScreenLocked(true);
+    setUnlockPassword('');
+    setUnlockError('');
+    try {
+      sessionStorage.setItem('bsm_screen_locked', '1');
+    } catch {
+    }
+  }, []);
+
+  const handleUnlockWebsite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unlockPassword.trim()) {
+      setUnlockError('Masukkan password akun Anda untuk membuka kunci.');
+      return;
+    }
+    setUnlockBusy(true);
+    setUnlockError('');
+    try {
+      await api.verifyScreenLock(unlockPassword);
+      setScreenLocked(false);
+      setUnlockPassword('');
+      try {
+        sessionStorage.removeItem('bsm_screen_locked');
+      } catch {
+      }
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : 'Password tidak valid.');
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!authUser) return;
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        lockWebsite();
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, [authUser, lockWebsite]);
+
+  const globalSearchOptions = useMemo<ComboboxOption[]>(() => {
+    const out: ComboboxOption[] = [];
+    for (const o of offices) {
+      out.push({
+        id: `go-office-${o.id}`,
+        label: `[${o.kode_kantor}] ${o.nama_area}`,
+        sublabel: `${o.kab_kota} · ${o.total_aktif ?? 0} aktif`,
+        category: 'Area',
+        value: o.nama_area,
+        meta: { type: 'office', officeId: o.id },
+      });
+    }
+    for (const emp of employees.slice(0, 120)) {
+      out.push({
+        id: `go-emp-${emp.id}`,
+        label: emp.nama_karyawan,
+        sublabel: `${emp.nib} · ${emp.jabatan} · ${emp.nama_area}`,
+        category: emp.status_karyawan === 'aktif' ? 'Karyawan' : 'Keluar',
+        value: emp.nama_karyawan,
+        meta: { type: 'employee', employee: emp },
+      });
+    }
+    for (const pos of positions) {
+      out.push({
+        id: `go-pos-${pos.id}`,
+        label: pos.nama_jabatan,
+        sublabel: `Filter karyawan jabatan ${pos.nama_jabatan}`,
+        category: 'Jabatan',
+        value: pos.nama_jabatan,
+        meta: { type: 'position', jabatan: pos.nama_jabatan },
+      });
+    }
+    const pages: Array<{ id: ActiveTab; label: string; desc: string }> = [
+      { id: 'dashboard', label: 'Dashboard Workforce', desc: 'Ringkasan peta & analitik nasional' },
+      { id: 'karyawan', label: 'Data Karyawan Aktif', desc: 'Tabel & filter manpower aktif' },
+      { id: 'cetak-pkwt', label: 'Cetak & Arsip Surat PKWT', desc: 'Generator DOCX & PDF kontrak' },
+      { id: 'resign', label: 'Arsip Karyawan Keluar', desc: 'Riwayat & pembatalan status keluar' },
+      { id: 'kantor', label: 'Database Kantor & Area', desc: 'Master lokasi cabang' },
+      { id: 'pengaturan', label: 'Pengaturan & Rollback Transaksi', desc: 'Master jabatan, transaksi & backup' },
+    ];
+    for (const p of pages) {
+      out.push({
+        id: `go-tab-${p.id}`,
+        label: p.label,
+        sublabel: p.desc,
+        category: 'Halaman',
+        value: p.label,
+        meta: { type: 'tab', tab: p.id },
+      });
+    }
+    return out;
+  }, [offices, employees, positions]);
+
+  const handleGlobalSearchSelect = (opt: ComboboxOption) => {
+    const meta = opt.meta || {};
+    if (meta.type === 'employee' && meta.employee) {
+      setDetailEmp(meta.employee as Employee);
+    } else if (meta.type === 'office' && typeof meta.officeId === 'number') {
+      setSelectedOfficeId(meta.officeId);
+    } else if (meta.type === 'position' && typeof meta.jabatan === 'string') {
+      setJabatanJumpFilter(meta.jabatan);
+      setActiveTab('karyawan');
+    } else if (meta.type === 'tab' && typeof meta.tab === 'string') {
+      setActiveTab(meta.tab as ActiveTab);
+    }
+    setGlobalQuery('');
+  };
 
   const navItems: NavItemConfig[] = [
     {
@@ -521,7 +738,7 @@ export function App() {
               />
               <div className="min-w-0">
                 <div
-                  className="font-display truncate text-[14.5px] font-extrabold leading-tight tracking-tight"
+                  className="font-display truncate text-[13.5px] font-extrabold leading-tight tracking-tight"
                   style={{ color: 'var(--sidebar-text)' }}
                 >
                   {settings.app_name}
@@ -755,7 +972,7 @@ export function App() {
   }
 
   return (
-    <div className="flex min-h-screen" style={{ background: 'var(--bg)', color: 'var(--text)' }}>
+    <div className="flex min-h-screen w-full max-w-full overflow-x-clip" style={{ background: 'var(--bg)', color: 'var(--text)' }}>
       <aside
         className={`bsm-sidebar hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:flex-col ${
           sidebarCollapsed ? 'lg:w-[76px]' : 'lg:w-[264px]'
@@ -779,7 +996,7 @@ export function App() {
         }`}
       >
         <header className="bsm-topbar sticky top-0 z-20">
-          <div className="mx-auto flex h-[68px] max-w-[1440px] items-center justify-between gap-3 px-4 lg:px-7">
+          <div className="mx-auto flex h-[64px] max-w-[1440px] items-center justify-between gap-3 px-4 lg:px-7">
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
@@ -795,24 +1012,38 @@ export function App() {
               </div>
 
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--text-3)' }}>
+                <div className="flex items-center gap-1.5 text-[11px] font-medium" style={{ color: 'var(--text-3)' }}>
                   <span style={{ color: 'var(--brand-blue)' }} className="font-semibold">
                     {settings.app_name}
                   </span>
-                  <ChevronRight className="h-3.5 w-3.5" />
+                  <ChevronRight className="h-3 w-3" />
                   <span className="truncate">{currentPage.crumb}</span>
                 </div>
-                <h1 className="font-display truncate text-base font-bold sm:text-[17px]" style={{ color: 'var(--text)' }}>
+                <h1 className="font-display truncate text-[15px] font-bold sm:text-base" style={{ color: 'var(--text)' }}>
                   {currentPage.title}
                 </h1>
               </div>
+            </div>
+
+            <div className="hidden w-full max-w-[300px] md:block lg:max-w-[330px]">
+              <AutocompleteCombobox
+                options={globalSearchOptions}
+                value={globalQuery}
+                onChange={setGlobalQuery}
+                onSelect={handleGlobalSearchSelect}
+                placeholder="Cari karyawan, NIB, area, atau menu..."
+                openOnFocus
+                compact
+                headerLabel="Pencarian Cepat HRIS"
+                ariaLabel="Pencarian Cepat HRIS"
+              />
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
               {selectedOffice && (
                 <div className="saas-chip hidden xl:inline-flex">
                   <span>{selectedOffice.kode_kantor}</span>
-                  <span className="max-w-[120px] truncate">{selectedOffice.nama_area}</span>
+                  <span className="max-w-[110px] truncate">{selectedOffice.nama_area}</span>
                   <button
                     type="button"
                     onClick={() => setSelectedOfficeId(null)}
@@ -825,28 +1056,21 @@ export function App() {
               )}
 
               <div
-                className="hidden items-center gap-2 rounded-xl py-1 pl-1 pr-3 text-xs sm:inline-flex"
+                className="hidden items-center gap-2 rounded-lg px-2.5 py-1 text-xs sm:inline-flex"
                 style={{
                   background: 'var(--surface-2)',
                   border: '1px solid var(--line)',
                 }}
-                title={liveBadgeConfig.title}
+                title={`${liveBadgeConfig.title} · Mode: ${runtimeMode === 'cloudflare-pages' ? 'Event-Driven ETag' : 'Local SSE'}`}
               >
-                {connectionState === 'connected' ? (
-                  <span className="bsm-live-broadcast !rounded-lg !px-2.5 !py-1 !text-[11px]">
-                    <span className="bsm-live-broadcast-dot !h-2 !w-2" />
-                    <span>LIVE</span>
+                <span className={`bsm-live-status !border-0 !bg-transparent !p-0 ${liveBadgeConfig.cls}`}>
+                  <span className="bsm-live-dot !h-2 !w-2">
+                    <span className="bsm-live-dot-core !h-2 !w-2" style={{ background: liveBadgeConfig.dot }} />
                   </span>
-                ) : (
-                  <span className={`bsm-live-status ${liveBadgeConfig.cls}`}>
-                    <span className="bsm-live-dot">
-                      <span className="bsm-live-dot-core" style={{ background: liveBadgeConfig.dot }} />
-                    </span>
-                    {liveBadgeConfig.label}
-                  </span>
-                )}
-                <span className="font-mono-num text-[11px] font-semibold" style={{ color: 'var(--text-2)' }}>
-                  {lastUpdated ? lastUpdated.toLocaleTimeString('id-ID', { hour12: false }) : '--:--:--'} WIB
+                  <span>{connectionState === 'connected' ? (runtimeMode === 'cloudflare-pages' ? 'Sinkron' : 'Live') : liveBadgeConfig.label}</span>
+                </span>
+                <span className="font-mono-num text-[11px] font-medium" style={{ color: 'var(--text-3)' }}>
+                  {lastUpdated ? lastUpdated.toLocaleTimeString('id-ID', { hour12: false }) : '--:--:--'}
                 </span>
               </div>
 
@@ -867,17 +1091,28 @@ export function App() {
                 title="Download Laporan Database PDF (Ceklis Kolom)"
               >
                 <Download className="h-3.5 w-3.5" style={{ color: 'var(--brand-blue)' }} />
-                <span className="hidden md:inline">Laporan PDF</span>
+                <span className="hidden lg:inline">PDF</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => refreshAll(false)}
+                onClick={() => refreshAll(false, true)}
                 className="fl-btn fl-btn-secondary !px-2.5 !py-1.5 !text-xs"
-                title="Sinkronkan Data Terbaru"
+                title="Cek & Sinkronkan Data Terbaru"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                <span className="hidden md:inline">Sync</span>
+                <span className="hidden lg:inline">Sync</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={lockWebsite}
+                className="fl-btn fl-btn-secondary !px-2.5 !py-1.5 !text-xs"
+                title="Kunci Website (Ctrl+Shift+L)"
+                aria-label="Kunci Layar Website"
+              >
+                <Lock className="h-3.5 w-3.5" style={{ color: 'var(--text-2)' }} />
+                <span className="hidden xl:inline">Kunci</span>
               </button>
 
               <button
@@ -1051,7 +1286,10 @@ export function App() {
                   setReligions(latest);
                 }}
                 onOfficesChanged={async () => {
-                  await refreshAll(true);
+                  await refreshAll(true, true);
+                }}
+                onDataChanged={async () => {
+                  await refreshAll(true, true);
                 }}
                 onOpenOffices={() => setActiveTab('kantor')}
                 onNotify={(msg, type) => notify(msg, type === 'error' ? 'err' : 'ok')}
@@ -1206,6 +1444,76 @@ export function App() {
               className="bsm-crud-progress h-full w-full"
               style={{ background: toast.type === 'err' ? 'var(--red)' : 'var(--green)' }}
             />
+          </div>
+        </div>
+      )}
+
+      {screenLocked && (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center p-4"
+          style={{
+            background: 'color-mix(in srgb, var(--bg) 82%, rgba(11, 17, 32, 0.72))',
+            backdropFilter: 'blur(14px)',
+            WebkitBackdropFilter: 'blur(14px)',
+          }}
+        >
+          <div className="fl-panel bsm-modal-panel w-full max-w-sm space-y-4 p-6">
+            <div className="flex items-center gap-3">
+              <div
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
+                style={{ background: 'var(--brand-blue-soft)', color: 'var(--brand-blue)' }}
+              >
+                <Lock className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-display text-base font-bold" style={{ color: 'var(--text)' }}>
+                  Website Dikunci
+                </h2>
+                <p className="truncate text-xs" style={{ color: 'var(--text-3)' }}>
+                  {authUser.name} · {authUser.email}
+                </p>
+              </div>
+            </div>
+
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-2)' }}>
+              Sesi kerja Anda tetap tersimpan aman. Masukkan password akun untuk membuka kembali tampilan HRIS.
+            </p>
+
+            <form onSubmit={handleUnlockWebsite} className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold" style={{ color: 'var(--text-2)' }}>
+                  Password Akun
+                </label>
+                <input
+                  type="password"
+                  autoFocus
+                  value={unlockPassword}
+                  onChange={(e) => setUnlockPassword(e.target.value)}
+                  placeholder="Masukkan password..."
+                  className="fl-input"
+                />
+              </div>
+
+              {unlockError && (
+                <div className="badge-merah rounded-lg px-3 py-2 text-xs font-medium">
+                  {unlockError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="fl-btn fl-btn-ghost !px-2.5 !py-2 !text-xs"
+                >
+                  <LogOut className="h-3.5 w-3.5" /> Keluar Akun
+                </button>
+                <button type="submit" disabled={unlockBusy} className="fl-btn fl-btn-primary !px-4 !py-2 !text-xs">
+                  <Unlock className="h-3.5 w-3.5" />
+                  {unlockBusy ? 'Memverifikasi...' : 'Buka Kunci'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

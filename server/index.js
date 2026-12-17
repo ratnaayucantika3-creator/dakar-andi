@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import {
   getAllHydratedEmployees,
   getAppSettings,
   getRecentActivities,
+  getSyncState,
   hashPassword,
   hydrateEmployeeRow,
   logActivity,
@@ -18,12 +20,22 @@ import {
   updateAppSettings,
   verifyPassword,
 } from './db.js';
+import {
+  getBackupDir,
+  getStorageAndBackupStatus,
+  listTransactions,
+  recordTransaction,
+  rollbackTransactionById,
+  runTransactionBackup,
+  startBackupScheduler,
+} from './tx-manager.js';
 import { buildPkwtDocxBuffer } from './pkwt-docx.js';
 import { buildReportPdfBuffer } from './report-pdf.js';
 import {
   deleteFromSupabaseInBackground,
   getSupabaseConfig,
   getSupabaseStatus,
+  hydrateFromSupabaseIfEmpty,
   syncAllToSupabase,
   syncTableInBackground,
 } from './supabase.js';
@@ -35,6 +47,69 @@ const PORT = Number(process.env.PORT || 3001);
 
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
+
+const SENSITIVE_KEYS = new Set(['password', 'current_password', 'new_password', 'password_hash', 'token', 'access_token']);
+
+function sanitizeForLog(val, depth = 0) {
+  if (val === null || val === undefined || depth > 2) return val;
+  if (typeof val === 'string') return val.length > 120 ? `${val.slice(0, 120)}...` : val;
+  if (Array.isArray(val)) return { count: val.length, sample: val.slice(0, 3).map((v) => sanitizeForLog(v, depth + 1)) };
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (SENSITIVE_KEYS.has(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = sanitizeForLog(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+app.use('/api', (req, res, next) => {
+  req.authUser = getAuthUserFromReq(req);
+  if (req.path === '/events') return next();
+  const startedAt = Date.now();
+  const reqId = crypto.randomUUID().slice(0, 8);
+  res.locals.obs = { reqId, dbOps: [] };
+  res.setHeader('X-Request-Id', reqId);
+
+  const originalJson = res.json.bind(res);
+  res.json = (body) => {
+    res.locals.obs.responseSummary = Array.isArray(body)
+      ? { type: 'array', count: body.length }
+      : body && typeof body === 'object'
+        ? { type: 'object', keys: Object.keys(body).slice(0, 8), error: body.error || undefined }
+        : { type: typeof body };
+    return originalJson(body);
+  };
+
+  res.on('finish', () => {
+    const durationMs = Date.now() - startedAt;
+    const isErr = res.statusCode >= 400;
+    const logPayload = {
+      ts: new Date().toISOString(),
+      runtime: 'local-sqlite',
+      level: isErr ? 'error' : 'info',
+      reqId,
+      method: req.method,
+      path: req.originalUrl,
+      status: res.statusCode,
+      durationMs,
+      actor: req.authUser?.email || 'anonymous',
+      payload: ['POST', 'PUT', 'PATCH'].includes(req.method) ? sanitizeForLog(req.body) : undefined,
+      dbOps: res.locals.obs.dbOps.length > 0 ? res.locals.obs.dbOps : undefined,
+      response: res.locals.obs.responseSummary,
+    };
+    const line = JSON.stringify(logPayload);
+    if (isErr) console.error('[BSM OBS ERROR]', line);
+    else console.log('[BSM OBS]', line);
+  });
+
+  next();
+});
 
 const sseClients = new Set();
 
@@ -176,6 +251,15 @@ app.get('/api/auth/me', (req, res) => {
     });
   }
   res.json({ user: sanitizeUser(user) });
+});
+
+app.post('/api/auth/verify-lock', requireAuth, (req, res) => {
+  const password = String(req.body?.password || '');
+  if (!password) return res.status(400).json({ error: 'Password wajib diisi untuk membuka kunci.' });
+  if (req.authUser.password_hash && !verifyPassword(password, req.authUser.password_hash)) {
+    return res.status(401).json({ error: 'Password salah. Layar tetap terkunci.' });
+  }
+  res.json({ unlocked: true, user: sanitizeUser(req.authUser) });
 });
 
 app.post('/api/auth/register', (req, res) => {
@@ -394,8 +478,14 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 app.get('/api/users', requireMaster, (_req, res) => {
-  const rows = db.prepare('SELECT * FROM users ORDER BY CASE role WHEN "master" THEN 0 ELSE 1 END, CASE status WHEN "pending" THEN 0 WHEN "active" THEN 1 ELSE 2 END, id ASC').all();
-  res.json(rows.map(sanitizeUser));
+  try {
+    const rows = db
+      .prepare("SELECT * FROM users ORDER BY CASE role WHEN 'master' THEN 0 ELSE 1 END, CASE status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, id ASC")
+      .all();
+    res.json(rows.map(sanitizeUser));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/users', requireMaster, (req, res) => {
@@ -523,14 +613,29 @@ app.post('/api/positions', (req, res) => {
     const nama = String(req.body?.nama_jabatan || '').trim();
     const dept = String(req.body?.departemen || 'Operasional').trim();
     if (!nama) return res.status(400).json({ error: 'Nama jabatan wajib diisi.' });
-    const ins = db.prepare('INSERT INTO positions (nama_jabatan, departemen) VALUES (?, ?)').run(nama, dept);
-    const created = db.prepare('SELECT * FROM positions WHERE id = ?').get(ins.lastInsertRowid);
+    const actor = req.authUser?.name || 'HR Admin';
+    const created = runInTransaction(() => {
+      const ins = db.prepare('INSERT INTO positions (nama_jabatan, departemen) VALUES (?, ?)').run(nama, dept);
+      const row = db.prepare('SELECT * FROM positions WHERE id = ?').get(ins.lastInsertRowid);
+      recordTransaction({
+        action_type: 'INSERT',
+        entity_type: 'position',
+        entity_id: row.id,
+        actor,
+        summary: `Tambah jabatan: ${row.nama_jabatan}`,
+        before_snapshot: null,
+        after_snapshot: { position: row },
+      });
+      return row;
+    }, 'positions');
+    res.locals.obs?.dbOps.push({ op: 'INSERT', table: 'positions', id: created.id });
     recordAndBroadcast({
       event_type: 'position_created',
       entity_type: 'settings',
       entity_id: created.id,
       employee_name: created.nama_jabatan,
       employee_nib: 'JABATAN',
+      actor,
       summary: `Master Jabatan ditambahkan: ${created.nama_jabatan}`,
       details: created.departemen,
     });
@@ -550,10 +655,27 @@ app.put('/api/positions/:id', (req, res) => {
     const nama = String(req.body?.nama_jabatan || '').trim();
     const dept = String(req.body?.departemen || 'Operasional').trim();
     if (!nama) return res.status(400).json({ error: 'Nama jabatan wajib diisi.' });
-    const info = db.prepare('UPDATE positions SET nama_jabatan = ?, departemen = ? WHERE id = ?').run(nama, dept, id);
-    if (info.changes === 0) return res.status(404).json({ error: 'Jabatan tidak ditemukan.' });
+    const actor = req.authUser?.name || 'HR Admin';
+    const updated = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM positions WHERE id = ?').get(id);
+      if (!before) return null;
+      db.prepare('UPDATE positions SET nama_jabatan = ?, departemen = ? WHERE id = ?').run(nama, dept, id);
+      const after = db.prepare('SELECT * FROM positions WHERE id = ?').get(id);
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'position',
+        entity_id: id,
+        actor,
+        summary: `Ubah jabatan: ${before.nama_jabatan} -> ${after.nama_jabatan}`,
+        before_snapshot: { position: before },
+        after_snapshot: { position: after },
+      });
+      return after;
+    }, 'positions');
+    if (!updated) return res.status(404).json({ error: 'Jabatan tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'UPDATE', table: 'positions', id });
     syncTableInBackground(db, 'positions', 'id');
-    res.json(db.prepare('SELECT * FROM positions WHERE id = ?').get(id));
+    res.json(updated);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: 'Nama jabatan sudah digunakan.' });
@@ -565,7 +687,24 @@ app.put('/api/positions/:id', (req, res) => {
 app.delete('/api/positions/:id', (req, res) => {
   try {
     const id = Number(req.params.id);
-    db.prepare('DELETE FROM positions WHERE id = ?').run(id);
+    const actor = req.authUser?.name || 'HR Admin';
+    const deleted = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM positions WHERE id = ?').get(id);
+      if (!before) return null;
+      db.prepare('DELETE FROM positions WHERE id = ?').run(id);
+      recordTransaction({
+        action_type: 'DELETE',
+        entity_type: 'position',
+        entity_id: id,
+        actor,
+        summary: `Hapus jabatan: ${before.nama_jabatan}`,
+        before_snapshot: { position: before },
+        after_snapshot: null,
+      });
+      return before;
+    }, 'positions');
+    if (!deleted) return res.status(404).json({ error: 'Jabatan tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'DELETE', table: 'positions', id });
     deleteFromSupabaseInBackground('positions', 'id', id);
     res.json({ deleted: true });
   } catch (err) {
@@ -585,14 +724,29 @@ app.post('/api/religions', (req, res) => {
   try {
     const nama = String(req.body?.nama_agama || '').trim();
     if (!nama) return res.status(400).json({ error: 'Nama agama wajib diisi.' });
-    const ins = db.prepare('INSERT INTO religions (nama_agama) VALUES (?)').run(nama);
-    const created = db.prepare('SELECT * FROM religions WHERE id = ?').get(ins.lastInsertRowid);
+    const actor = req.authUser?.name || 'HR Admin';
+    const created = runInTransaction(() => {
+      const ins = db.prepare('INSERT INTO religions (nama_agama) VALUES (?)').run(nama);
+      const row = db.prepare('SELECT * FROM religions WHERE id = ?').get(ins.lastInsertRowid);
+      recordTransaction({
+        action_type: 'INSERT',
+        entity_type: 'religion',
+        entity_id: row.id,
+        actor,
+        summary: `Tambah agama: ${row.nama_agama}`,
+        before_snapshot: null,
+        after_snapshot: { religion: row },
+      });
+      return row;
+    }, 'religions');
+    res.locals.obs?.dbOps.push({ op: 'INSERT', table: 'religions', id: created.id });
     recordAndBroadcast({
       event_type: 'settings_updated',
       entity_type: 'religion',
       entity_id: created.id,
       employee_name: created.nama_agama,
       employee_nib: 'AGAMA',
+      actor,
       summary: `Master Agama ditambahkan: ${created.nama_agama}`,
     });
     syncTableInBackground(db, 'religions', 'id');
@@ -610,10 +764,27 @@ app.put('/api/religions/:id', (req, res) => {
     const id = Number(req.params.id);
     const nama = String(req.body?.nama_agama || '').trim();
     if (!nama) return res.status(400).json({ error: 'Nama agama wajib diisi.' });
-    const info = db.prepare('UPDATE religions SET nama_agama = ? WHERE id = ?').run(nama, id);
-    if (info.changes === 0) return res.status(404).json({ error: 'Data agama tidak ditemukan.' });
+    const actor = req.authUser?.name || 'HR Admin';
+    const updated = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM religions WHERE id = ?').get(id);
+      if (!before) return null;
+      db.prepare('UPDATE religions SET nama_agama = ? WHERE id = ?').run(nama, id);
+      const after = db.prepare('SELECT * FROM religions WHERE id = ?').get(id);
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'religion',
+        entity_id: id,
+        actor,
+        summary: `Ubah agama: ${before.nama_agama} -> ${after.nama_agama}`,
+        before_snapshot: { religion: before },
+        after_snapshot: { religion: after },
+      });
+      return after;
+    }, 'religions');
+    if (!updated) return res.status(404).json({ error: 'Data agama tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'UPDATE', table: 'religions', id });
     syncTableInBackground(db, 'religions', 'id');
-    res.json(db.prepare('SELECT * FROM religions WHERE id = ?').get(id));
+    res.json(updated);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: 'Nama agama sudah digunakan.' });
@@ -625,7 +796,24 @@ app.put('/api/religions/:id', (req, res) => {
 app.delete('/api/religions/:id', (req, res) => {
   try {
     const id = Number(req.params.id);
-    db.prepare('DELETE FROM religions WHERE id = ?').run(id);
+    const actor = req.authUser?.name || 'HR Admin';
+    const deleted = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM religions WHERE id = ?').get(id);
+      if (!before) return null;
+      db.prepare('DELETE FROM religions WHERE id = ?').run(id);
+      recordTransaction({
+        action_type: 'DELETE',
+        entity_type: 'religion',
+        entity_id: id,
+        actor,
+        summary: `Hapus agama: ${before.nama_agama}`,
+        before_snapshot: { religion: before },
+        after_snapshot: null,
+      });
+      return before;
+    }, 'religions');
+    if (!deleted) return res.status(404).json({ error: 'Data agama tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'DELETE', table: 'religions', id });
     deleteFromSupabaseInBackground('religions', 'id', id);
     res.json({ deleted: true });
   } catch (err) {
@@ -635,8 +823,11 @@ app.delete('/api/religions/:id', (req, res) => {
 
 app.get('/api/health', (_req, res) => {
   const settings = getAppSettings();
+  const syncState = getSyncState();
   res.json({
     status: 'live',
+    runtime: 'local-sqlite',
+    syncVersion: syncState.version,
     app: settings.app_name,
     company: settings.company_name,
     timestamp: new Date().toISOString(),
@@ -657,6 +848,23 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/sync/version', (req, res) => {
+  const state = getSyncState();
+  const etag = `"bsm-v${state.version}"`;
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'no-cache');
+  if (req.headers['if-none-match'] === etag) {
+    return res.status(304).end();
+  }
+  res.json({
+    version: state.version,
+    etag,
+    lastTable: state.last_table,
+    updatedAt: state.updated_at,
+    runtime: 'local-sqlite',
+  });
+});
+
 app.get('/api/settings', (_req, res) => {
   try {
     res.json(getAppSettings());
@@ -667,18 +875,99 @@ app.get('/api/settings', (_req, res) => {
 
 app.put('/api/settings', (req, res) => {
   try {
+    const actor = req.authUser?.name || 'HR Admin';
+    const beforeSettings = getAppSettings();
     const updated = updateAppSettings(req.body || {});
+    runInTransaction(() => {
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'settings',
+        entity_id: null,
+        actor,
+        summary: 'Pengaturan aplikasi & default PKWT diperbarui',
+        before_snapshot: { settings: beforeSettings },
+        after_snapshot: { settings: updated },
+      });
+    }, 'app_settings');
+    res.locals.obs?.dbOps.push({ op: 'UPDATE', table: 'app_settings' });
     recordAndBroadcast({
       event_type: 'settings_updated',
       entity_type: 'settings',
       entity_id: null,
       employee_name: updated.company_name,
       employee_nib: updated.company_short,
+      actor,
       summary: 'Pengaturan aplikasi & default PKWT diperbarui',
       details: `Pihak 1: ${updated.pihak1_nama} · Kritis < ${updated.contract_critical_days} hr · Warning ≤ ${updated.contract_warning_days} hr`,
     });
     syncTableInBackground(db, 'app_settings', 'setting_key');
     res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/transactions', requireAuth, (req, res) => {
+  try {
+    const limit = Number(req.query.limit || 60);
+    const entityType = String(req.query.entity_type || 'all');
+    const items = listTransactions(limit, entityType);
+    const storage = getStorageAndBackupStatus();
+    res.json({ items, storage });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/transactions/:txId/rollback', requireAuth, (req, res) => {
+  try {
+    const txId = String(req.params.txId || '').trim();
+    const actor = req.authUser?.name || 'HR Admin';
+    const result = rollbackTransactionById(txId, actor);
+    res.locals.obs?.dbOps.push({ op: 'ROLLBACK', txId, tables: result.affectedTables });
+    for (const tbl of result.affectedTables) {
+      syncTableInBackground(db, tbl, tbl === 'app_settings' ? 'setting_key' : 'id');
+    }
+    recordAndBroadcast({
+      event_type: 'transaction_rollback',
+      entity_type: result.entity_type,
+      entity_id: result.entity_id,
+      employee_name: result.tx_id,
+      employee_nib: 'ROLLBACK',
+      actor,
+      summary: result.summary,
+      details: `Transaksi ${result.tx_id} berhasil di-rollback`,
+    });
+    res.json({ rolledBack: true, ...result });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/transactions/backup', requireAuth, (req, res) => {
+  try {
+    const force = req.body?.force !== false;
+    const result = runTransactionBackup({ force, reason: 'manual' });
+    res.locals.obs?.dbOps.push({ op: 'TX_BACKUP', filename: result.filename, count: result.archivedCount });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/transactions/backups/:filename', requireAuth, (req, res) => {
+  try {
+    const safeName = path.basename(String(req.params.filename || ''));
+    if (!safeName || (!safeName.endsWith('.json.gz') && !safeName.endsWith('.json'))) {
+      return res.status(400).json({ error: 'Nama file backup tidak valid.' });
+    }
+    const fullPath = path.join(getBackupDir(), safeName);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'File backup tidak ditemukan.' });
+    }
+    res.setHeader('Content-Type', safeName.endsWith('.gz') ? 'application/gzip' : 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.sendFile(fullPath);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -756,122 +1045,187 @@ app.get('/api/pkwt', (req, res) => {
   }
 });
 
+function buildDashboardPayload(officeIdFilter, monthsRange, preloadedOffices = null, preloadedEmployees = null) {
+  const offices = preloadedOffices || db.prepare('SELECT * FROM offices ORDER BY id ASC').all();
+  const allEmployees = preloadedEmployees || getAllHydratedEmployees();
+
+  const mapPoints = offices.map((o) => {
+    const areaEmps = allEmployees.filter((e) => e.office_id === o.id);
+    const aktif = areaEmps.filter((e) => e.status_karyawan === 'aktif');
+    const keluar = areaEmps.filter((e) => e.status_karyawan === 'keluar');
+    const merah = aktif.filter((e) => e.status_sisa_kontrak === 'merah').length;
+    const kuning = aktif.filter((e) => e.status_sisa_kontrak === 'kuning').length;
+    const hijau = aktif.filter((e) => e.status_sisa_kontrak === 'hijau').length;
+
+    const minMp = Math.max(0, Number(o.min_manpower) || 0);
+    const deficit = minMp > 0 ? Math.max(0, minMp - aktif.length) : 0;
+
+    return {
+      ...o,
+      min_manpower: minMp,
+      deficit_manpower: deficit,
+      total_aktif: aktif.length,
+      total_resign: keluar.length,
+      kontrak_merah: merah,
+      kontrak_kuning: kuning,
+      kontrak_hijau: hijau,
+      bsm_count: aktif.filter((e) => e.note === 'BSM').length,
+      handover_count: aktif.filter((e) => e.note === 'Handover').length,
+      severity: merah > 0 ? 'merah' : kuning > 0 ? 'kuning' : 'hijau',
+    };
+  });
+
+  const understaffedAreas = mapPoints
+    .filter((m) => (!officeIdFilter || m.id === officeIdFilter) && m.min_manpower > 0 && m.total_aktif < m.min_manpower)
+    .sort((a, b) => b.deficit_manpower - a.deficit_manpower || a.nama_area.localeCompare(b.nama_area));
+
+  const scoped = officeIdFilter
+    ? allEmployees.filter((e) => e.office_id === officeIdFilter)
+    : allEmployees;
+
+  const activeList = scoped.filter((e) => e.status_karyawan === 'aktif');
+  const resignedList = scoped.filter((e) => e.status_karyawan === 'keluar');
+
+  const kontrakMerah = activeList.filter((e) => e.status_sisa_kontrak === 'merah');
+  const kontrakKuning = activeList.filter((e) => e.status_sisa_kontrak === 'kuning');
+  const kontrakHijau = activeList.filter((e) => e.status_sisa_kontrak === 'hijau');
+
+  const jabatanMap = new Map();
+  for (const emp of activeList) {
+    jabatanMap.set(emp.jabatan, (jabatanMap.get(emp.jabatan) || 0) + 1);
+  }
+  const jabatanChart = [...jabatanMap.entries()]
+    .map(([jabatan, total]) => ({ jabatan, total }))
+    .sort((a, b) => b.total - a.total);
+
+  const now = new Date();
+  const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  const buckets = [];
+  for (let i = monthsRange - 1; i >= 0; i--) {
+    const dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+    buckets.push({
+      key,
+      label: `${monthLabels[dt.getMonth()]} ${String(dt.getFullYear()).slice(-2)}`,
+      join: 0,
+      resign: 0,
+    });
+  }
+  const bucketMap = new Map(buckets.map((b) => [b.key, b]));
+
+  for (const emp of scoped) {
+    if (emp.join_date) {
+      const joinKey = emp.join_date.slice(0, 7);
+      if (bucketMap.has(joinKey)) bucketMap.get(joinKey).join += 1;
+    }
+    if (emp.status_karyawan === 'keluar' && emp.tanggal_resign) {
+      const resignKey = emp.tanggal_resign.slice(0, 7);
+      if (bucketMap.has(resignKey)) bucketMap.get(resignKey).resign += 1;
+    }
+  }
+
+  const exitCategoryMap = new Map();
+  for (const r of resignedList) {
+    const cat = r.kategori_keluar || 'Resign';
+    exitCategoryMap.set(cat, (exitCategoryMap.get(cat) || 0) + 1);
+  }
+
+  const urgentContracts = [...kontrakMerah, ...kontrakKuning]
+    .sort((a, b) => (a.sisa_kontrak_hari ?? 9999) - (b.sisa_kontrak_hari ?? 9999))
+    .slice(0, 12);
+
+  return {
+    liveAt: new Date().toISOString(),
+    filterOfficeId: officeIdFilter,
+    kpi: {
+      totalAktif: activeList.length,
+      totalResign: resignedList.length,
+      totalBsm: activeList.filter((e) => e.note === 'BSM').length,
+      totalHandover: activeList.filter((e) => e.note === 'Handover').length,
+      kontrakMerah: kontrakMerah.length,
+      kontrakKuning: kontrakKuning.length,
+      kontrakHijau: kontrakHijau.length,
+      totalArea: offices.length,
+      totalUnderstaffed: understaffedAreas.length,
+      totalDeficitManpower: understaffedAreas.reduce((sum, m) => sum + m.deficit_manpower, 0),
+    },
+    mapPoints,
+    understaffedAreas,
+    jabatanChart,
+    joinVsResignChart: buckets,
+    exitCategories: [...exitCategoryMap.entries()].map(([kategori, total]) => ({ kategori, total })),
+    urgentContracts,
+    resignedPreview: resignedList.sort((a, b) => (b.tanggal_resign || '').localeCompare(a.tanggal_resign || '')),
+  };
+}
+
+app.get('/api/bootstrap', (req, res) => {
+  try {
+    const officeIdFilter = req.query.office_id ? Number(req.query.office_id) : null;
+    const monthsRange = Math.min(24, Math.max(3, Number(req.query.months || 12)));
+    const state = getSyncState();
+    const etag = `"bsm-v${state.version}-o${officeIdFilter || 0}-m${monthsRange}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'no-cache');
+    if (req.headers['if-none-match'] === etag) {
+      res.locals.obs?.dbOps.push({ op: 'CACHE_HIT_304', version: state.version });
+      return res.status(304).end();
+    }
+
+    const rawOffices = db.prepare('SELECT * FROM offices ORDER BY id ASC').all();
+    const allEmps = getAllHydratedEmployees();
+    const offices = rawOffices.map((o) => {
+      const emps = allEmps.filter((e) => e.office_id === o.id);
+      return {
+        ...o,
+        total_aktif: emps.filter((e) => e.status_karyawan === 'aktif').length,
+        total_resign: emps.filter((e) => e.status_karyawan === 'keluar').length,
+      };
+    });
+    const empMap = new Map(allEmps.map((e) => [e.id, e]));
+    const pkwtRows = db.prepare('SELECT * FROM pkwt_contracts ORDER BY id DESC').all();
+    const pkwts = pkwtRows
+      .map((p) => {
+        const emp = empMap.get(p.employee_id);
+        if (!emp) return null;
+        return {
+          ...p,
+          employee_nama: emp.nama_karyawan,
+          employee_nib: emp.nib,
+          employee_jabatan: emp.jabatan,
+          employee_status: emp.status_karyawan,
+          office_id: emp.office_id,
+          nama_area: emp.nama_area,
+          kode_kantor: emp.kode_kantor,
+          employee: emp,
+        };
+      })
+      .filter(Boolean);
+
+    res.locals.obs?.dbOps.push({ op: 'BOOTSTRAP', version: state.version, employees: allEmps.length, offices: offices.length });
+    res.json({
+      syncVersion: state.version,
+      etag,
+      runtime: 'local-sqlite',
+      offices,
+      employees: allEmps,
+      pkwts,
+      dashboard: buildDashboardPayload(officeIdFilter, monthsRange, rawOffices, allEmps),
+      activities: getRecentActivities(40),
+      settings: getAppSettings(),
+      positions: db.prepare('SELECT * FROM positions ORDER BY nama_jabatan ASC').all(),
+      religions: db.prepare('SELECT * FROM religions ORDER BY id ASC').all(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/dashboard', (req, res) => {
   try {
     const officeIdFilter = req.query.office_id ? Number(req.query.office_id) : null;
     const monthsRange = Math.min(24, Math.max(3, Number(req.query.months || 12)));
-
-    const offices = db.prepare('SELECT * FROM offices ORDER BY id ASC').all();
-    const allEmployees = getAllHydratedEmployees();
-
-    const mapPoints = offices.map((o) => {
-      const areaEmps = allEmployees.filter((e) => e.office_id === o.id);
-      const aktif = areaEmps.filter((e) => e.status_karyawan === 'aktif');
-      const keluar = areaEmps.filter((e) => e.status_karyawan === 'keluar');
-      const merah = aktif.filter((e) => e.status_sisa_kontrak === 'merah').length;
-      const kuning = aktif.filter((e) => e.status_sisa_kontrak === 'kuning').length;
-      const hijau = aktif.filter((e) => e.status_sisa_kontrak === 'hijau').length;
-
-      const minMp = Math.max(0, Number(o.min_manpower) || 0);
-      const deficit = minMp > 0 ? Math.max(0, minMp - aktif.length) : 0;
-
-      return {
-        ...o,
-        min_manpower: minMp,
-        deficit_manpower: deficit,
-        total_aktif: aktif.length,
-        total_resign: keluar.length,
-        kontrak_merah: merah,
-        kontrak_kuning: kuning,
-        kontrak_hijau: hijau,
-        bsm_count: aktif.filter((e) => e.note === 'BSM').length,
-        handover_count: aktif.filter((e) => e.note === 'Handover').length,
-        severity: merah > 0 ? 'merah' : kuning > 0 ? 'kuning' : 'hijau',
-      };
-    });
-
-    const understaffedAreas = mapPoints
-      .filter((m) => (!officeIdFilter || m.id === officeIdFilter) && m.min_manpower > 0 && m.total_aktif < m.min_manpower)
-      .sort((a, b) => b.deficit_manpower - a.deficit_manpower || a.nama_area.localeCompare(b.nama_area));
-
-    const scoped = officeIdFilter
-      ? allEmployees.filter((e) => e.office_id === officeIdFilter)
-      : allEmployees;
-
-    const activeList = scoped.filter((e) => e.status_karyawan === 'aktif');
-    const resignedList = scoped.filter((e) => e.status_karyawan === 'keluar');
-
-    const kontrakMerah = activeList.filter((e) => e.status_sisa_kontrak === 'merah');
-    const kontrakKuning = activeList.filter((e) => e.status_sisa_kontrak === 'kuning');
-    const kontrakHijau = activeList.filter((e) => e.status_sisa_kontrak === 'hijau');
-
-    const jabatanMap = new Map();
-    for (const emp of activeList) {
-      jabatanMap.set(emp.jabatan, (jabatanMap.get(emp.jabatan) || 0) + 1);
-    }
-    const jabatanChart = [...jabatanMap.entries()]
-      .map(([jabatan, total]) => ({ jabatan, total }))
-      .sort((a, b) => b.total - a.total);
-
-    const now = new Date();
-    const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
-    const buckets = [];
-    for (let i = monthsRange - 1; i >= 0; i--) {
-      const dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
-      buckets.push({
-        key,
-        label: `${monthLabels[dt.getMonth()]} ${String(dt.getFullYear()).slice(-2)}`,
-        join: 0,
-        resign: 0,
-      });
-    }
-    const bucketMap = new Map(buckets.map((b) => [b.key, b]));
-
-    for (const emp of scoped) {
-      if (emp.join_date) {
-        const joinKey = emp.join_date.slice(0, 7);
-        if (bucketMap.has(joinKey)) bucketMap.get(joinKey).join += 1;
-      }
-      if (emp.status_karyawan === 'keluar' && emp.tanggal_resign) {
-        const resignKey = emp.tanggal_resign.slice(0, 7);
-        if (bucketMap.has(resignKey)) bucketMap.get(resignKey).resign += 1;
-      }
-    }
-
-    const exitCategoryMap = new Map();
-    for (const r of resignedList) {
-      const cat = r.kategori_keluar || 'Resign';
-      exitCategoryMap.set(cat, (exitCategoryMap.get(cat) || 0) + 1);
-    }
-
-    const urgentContracts = [...kontrakMerah, ...kontrakKuning]
-      .sort((a, b) => (a.sisa_kontrak_hari ?? 9999) - (b.sisa_kontrak_hari ?? 9999))
-      .slice(0, 12);
-
-    res.json({
-      liveAt: new Date().toISOString(),
-      filterOfficeId: officeIdFilter,
-      kpi: {
-        totalAktif: activeList.length,
-        totalResign: resignedList.length,
-        totalBsm: activeList.filter((e) => e.note === 'BSM').length,
-        totalHandover: activeList.filter((e) => e.note === 'Handover').length,
-        kontrakMerah: kontrakMerah.length,
-        kontrakKuning: kontrakKuning.length,
-        kontrakHijau: kontrakHijau.length,
-        totalArea: offices.length,
-        totalUnderstaffed: understaffedAreas.length,
-        totalDeficitManpower: understaffedAreas.reduce((sum, m) => sum + m.deficit_manpower, 0),
-      },
-      mapPoints,
-      understaffedAreas,
-      jabatanChart,
-      joinVsResignChart: buckets,
-      exitCategories: [...exitCategoryMap.entries()].map(([kategori, total]) => ({ kategori, total })),
-      urgentContracts,
-      resignedPreview: resignedList.sort((a, b) => (b.tanggal_resign || '').localeCompare(a.tanggal_resign || '')),
-    });
+    res.json(buildDashboardPayload(officeIdFilter, monthsRange));
   } catch (err) {
     console.error('Dashboard error:', err);
     res.status(500).json({ error: err.message });
@@ -905,39 +1259,54 @@ app.post('/api/offices', (req, res) => {
         return res.status(400).json({ error: `Field "${f}" wajib diisi.` });
       }
     }
-    const stmt = db.prepare(`
-      INSERT INTO offices (
-        kode_kantor, nama_area, nama_kantor, nama_user, alamat_user, nama_jalan, nomor_jalan,
-        desa, kecamatan, kab_kota, kode_pos, nama_pimpinan, no_telp_kacab,
-        latitude, longitude, min_manpower
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    const actor = req.authUser?.name || 'HR Admin';
     const settings = getAppSettings();
-    const result = stmt.run(
-      String(b.kode_kantor).trim().toUpperCase(),
-      String(b.nama_area).trim(),
-      String(b.nama_kantor).trim(),
-      String(b.nama_user || settings.default_user_name).trim(),
-      String(b.alamat_user || settings.default_user_address).trim(),
-      String(b.nama_jalan).trim(),
-      String(b.nomor_jalan).trim(),
-      String(b.desa).trim(),
-      String(b.kecamatan).trim(),
-      String(b.kab_kota).trim(),
-      String(b.kode_pos).trim(),
-      String(b.nama_pimpinan).trim(),
-      String(b.no_telp_kacab).trim(),
-      Number(b.latitude ?? -6.9667),
-      Number(b.longitude ?? 110.4167),
-      Math.max(0, Math.round(Number(b.min_manpower) || 0))
-    );
-    const created = db.prepare('SELECT * FROM offices WHERE id = ?').get(result.lastInsertRowid);
+    const created = runInTransaction(() => {
+      const stmt = db.prepare(`
+        INSERT INTO offices (
+          kode_kantor, nama_area, nama_kantor, nama_user, alamat_user, nama_jalan, nomor_jalan,
+          desa, kecamatan, kab_kota, kode_pos, nama_pimpinan, no_telp_kacab,
+          latitude, longitude, min_manpower
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const result = stmt.run(
+        String(b.kode_kantor).trim().toUpperCase(),
+        String(b.nama_area).trim(),
+        String(b.nama_kantor).trim(),
+        String(b.nama_user || settings.default_user_name).trim(),
+        String(b.alamat_user || settings.default_user_address).trim(),
+        String(b.nama_jalan).trim(),
+        String(b.nomor_jalan).trim(),
+        String(b.desa).trim(),
+        String(b.kecamatan).trim(),
+        String(b.kab_kota).trim(),
+        String(b.kode_pos).trim(),
+        String(b.nama_pimpinan).trim(),
+        String(b.no_telp_kacab).trim(),
+        Number(b.latitude ?? -6.9667),
+        Number(b.longitude ?? 110.4167),
+        Math.max(0, Math.round(Number(b.min_manpower) || 0))
+      );
+      const row = db.prepare('SELECT * FROM offices WHERE id = ?').get(result.lastInsertRowid);
+      recordTransaction({
+        action_type: 'INSERT',
+        entity_type: 'office',
+        entity_id: row.id,
+        actor,
+        summary: `Tambah kantor: ${row.nama_area} (${row.kode_kantor})`,
+        before_snapshot: null,
+        after_snapshot: { office: row },
+      });
+      return row;
+    }, 'offices');
+    res.locals.obs?.dbOps.push({ op: 'INSERT', table: 'offices', id: created.id });
     recordAndBroadcast({
       event_type: 'office_created',
       entity_type: 'office',
       entity_id: created.id,
       employee_name: created.nama_area,
       employee_nib: created.kode_kantor,
+      actor,
       summary: `Kantor area baru ditambahkan: ${created.nama_area} (${created.kode_kantor})`,
       details: `${created.nama_kantor} · Kacab: ${created.nama_pimpinan}`,
     });
@@ -988,41 +1357,57 @@ app.put('/api/offices/:id', (req, res) => {
   try {
     const id = Number(req.params.id);
     const b = req.body;
-    const stmt = db.prepare(`
-      UPDATE offices SET
-        kode_kantor = ?, nama_area = ?, nama_kantor = ?, nama_user = ?, alamat_user = ?,
-        nama_jalan = ?, nomor_jalan = ?, desa = ?, kecamatan = ?, kab_kota = ?, kode_pos = ?,
-        nama_pimpinan = ?, no_telp_kacab = ?, latitude = ?, longitude = ?, min_manpower = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `);
+    const actor = req.authUser?.name || 'HR Admin';
     const settings = getAppSettings();
-    const info = stmt.run(
-      String(b.kode_kantor).trim().toUpperCase(),
-      String(b.nama_area).trim(),
-      String(b.nama_kantor).trim(),
-      String(b.nama_user || settings.default_user_name).trim(),
-      String(b.alamat_user || settings.default_user_address).trim(),
-      String(b.nama_jalan).trim(),
-      String(b.nomor_jalan).trim(),
-      String(b.desa).trim(),
-      String(b.kecamatan).trim(),
-      String(b.kab_kota).trim(),
-      String(b.kode_pos).trim(),
-      String(b.nama_pimpinan).trim(),
-      String(b.no_telp_kacab).trim(),
-      Number(b.latitude ?? -6.9667),
-      Number(b.longitude ?? 110.4167),
-      Math.max(0, Math.round(Number(b.min_manpower) || 0)),
-      id
-    );
-    if (info.changes === 0) return res.status(404).json({ error: 'Data kantor tidak ditemukan.' });
-    const updatedOffice = db.prepare('SELECT * FROM offices WHERE id = ?').get(id);
+    const updatedOffice = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM offices WHERE id = ?').get(id);
+      if (!before) return null;
+      db.prepare(`
+        UPDATE offices SET
+          kode_kantor = ?, nama_area = ?, nama_kantor = ?, nama_user = ?, alamat_user = ?,
+          nama_jalan = ?, nomor_jalan = ?, desa = ?, kecamatan = ?, kab_kota = ?, kode_pos = ?,
+          nama_pimpinan = ?, no_telp_kacab = ?, latitude = ?, longitude = ?, min_manpower = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        String(b.kode_kantor).trim().toUpperCase(),
+        String(b.nama_area).trim(),
+        String(b.nama_kantor).trim(),
+        String(b.nama_user || settings.default_user_name).trim(),
+        String(b.alamat_user || settings.default_user_address).trim(),
+        String(b.nama_jalan).trim(),
+        String(b.nomor_jalan).trim(),
+        String(b.desa).trim(),
+        String(b.kecamatan).trim(),
+        String(b.kab_kota).trim(),
+        String(b.kode_pos).trim(),
+        String(b.nama_pimpinan).trim(),
+        String(b.no_telp_kacab).trim(),
+        Number(b.latitude ?? -6.9667),
+        Number(b.longitude ?? 110.4167),
+        Math.max(0, Math.round(Number(b.min_manpower) || 0)),
+        id
+      );
+      const after = db.prepare('SELECT * FROM offices WHERE id = ?').get(id);
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'office',
+        entity_id: id,
+        actor,
+        summary: `Ubah kantor: ${after.nama_area} (${after.kode_kantor})`,
+        before_snapshot: { office: before },
+        after_snapshot: { office: after },
+      });
+      return after;
+    }, 'offices');
+    if (!updatedOffice) return res.status(404).json({ error: 'Data kantor tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'UPDATE', table: 'offices', id });
     recordAndBroadcast({
       event_type: 'office_updated',
       entity_type: 'office',
       entity_id: id,
       employee_name: updatedOffice.nama_area,
       employee_nib: updatedOffice.kode_kantor,
+      actor,
       summary: `Data kantor diperbarui: ${updatedOffice.nama_area}`,
       details: `Pimpinan: ${updatedOffice.nama_pimpinan}`,
     });
@@ -1040,8 +1425,23 @@ app.delete('/api/offices/:id', (req, res) => {
     if (used && used.cnt > 0) {
       return res.status(400).json({ error: `Tidak dapat menghapus kantor: masih ada ${used.cnt} karyawan terdaftar di area ini.` });
     }
-    const targetOffice = db.prepare('SELECT * FROM offices WHERE id = ?').get(id);
-    db.prepare('DELETE FROM offices WHERE id = ?').run(id);
+    const actor = req.authUser?.name || 'HR Admin';
+    const targetOffice = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM offices WHERE id = ?').get(id);
+      if (!before) return null;
+      db.prepare('DELETE FROM offices WHERE id = ?').run(id);
+      recordTransaction({
+        action_type: 'DELETE',
+        entity_type: 'office',
+        entity_id: id,
+        actor,
+        summary: `Hapus kantor: ${before.nama_area} (${before.kode_kantor})`,
+        before_snapshot: { office: before },
+        after_snapshot: null,
+      });
+      return before;
+    }, 'offices');
+    res.locals.obs?.dbOps.push({ op: 'DELETE', table: 'offices', id });
     deleteFromSupabaseInBackground('offices', 'id', id);
     if (targetOffice) {
       recordAndBroadcast({
@@ -1050,6 +1450,7 @@ app.delete('/api/offices/:id', (req, res) => {
         entity_id: id,
         employee_name: targetOffice.nama_area,
         employee_nib: targetOffice.kode_kantor,
+        actor,
         summary: `Kantor dihapus: ${targetOffice.nama_area} (${targetOffice.kode_kantor})`,
       });
     }
@@ -1148,58 +1549,75 @@ app.post('/api/employees', (req, res) => {
       return res.status(409).json({ error: `No. KTP sudah terdaftar pada karyawan aktif (${activeDupKtp.nama_karyawan}).` });
     }
 
-    const insertEmp = db.prepare(`
-      INSERT INTO employees (
-        office_id, nama_karyawan, jabatan, nib, no_ktp, tempat_lahir, tanggal_lahir,
-        alamat, no_hp, jenis_kelamin, agama, status_pernikahan, bank, no_rekening,
-        rekening_pribadi, note, no_kpk_bpjstk, no_jkn_bpjs_kes, status_karyawan
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aktif')
-    `);
-
-    const empRes = insertEmp.run(
-      Number(b.office_id),
-      String(b.nama_karyawan).trim(),
-      String(b.jabatan).trim(),
-      String(b.nib).trim().toUpperCase(),
-      String(b.no_ktp).trim(),
-      String(b.tempat_lahir).trim(),
-      String(b.tanggal_lahir).trim(),
-      String(b.alamat).trim(),
-      String(b.no_hp).trim(),
-      b.jenis_kelamin || 'Laki-laki',
-      b.agama || 'Islam',
-      b.status_pernikahan || 'Belum Menikah',
-      String(b.bank || '').trim(),
-      String(b.no_rekening || '').trim(),
-      String(b.rekening_pribadi || '').trim(),
-      b.note === 'Handover' ? 'Handover' : 'BSM',
-      String(b.no_kpk_bpjstk || '').trim(),
-      String(b.no_jkn_bpjs_kes || '').trim()
-    );
-
     const settings = getAppSettings();
-    const empId = Number(empRes.lastInsertRowid);
+    const actor = req.authUser?.name || 'HR Admin';
     const durasi = Math.max(1, Number(b.pkwt1_durasi_bulan || 6));
     const tglMulai = String(b.pkwt1_tanggal_mulai).trim();
     const tglSelesai = b.pkwt1_tanggal_selesai ? String(b.pkwt1_tanggal_selesai).trim() : addMonthsISO(tglMulai, durasi);
-    const countPkwt = db.prepare('SELECT COUNT(*) AS cnt FROM pkwt_contracts').get().cnt + 1;
-    const nomorSurat = String(b.pkwt1_nomor_surat || '').trim() || generateNomorSurat(office.kab_kota || office.kode_kantor, 1, tglMulai, countPkwt);
     const upahPokok = Number(b.pkwt1_upah_pokok ?? settings.default_upah_pokok);
     const uangMakan = Number(b.pkwt1_uang_makan ?? settings.default_uang_makan);
 
-    db.prepare(`
-      INSERT INTO pkwt_contracts (employee_id, pkwt_ke, nomor_surat, tanggal_mulai, durasi_bulan, tanggal_selesai, upah_pokok, uang_makan, keterangan)
-      VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
-    `).run(empId, nomorSurat, tglMulai, durasi, tglSelesai, upahPokok, uangMakan, String(b.pkwt1_keterangan || 'Kontrak Awal PKWT 1').trim());
+    const { created, pkwts } = runInTransaction(() => {
+      const insertEmp = db.prepare(`
+        INSERT INTO employees (
+          office_id, nama_karyawan, jabatan, nib, no_ktp, tempat_lahir, tanggal_lahir,
+          alamat, no_hp, jenis_kelamin, agama, status_pernikahan, bank, no_rekening,
+          rekening_pribadi, note, no_kpk_bpjstk, no_jkn_bpjs_kes, status_karyawan
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aktif')
+      `);
 
-    const created = db.prepare('SELECT * FROM employees WHERE id = ?').get(empId);
-    const pkwts = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(empId);
+      const empRes = insertEmp.run(
+        Number(b.office_id),
+        String(b.nama_karyawan).trim(),
+        String(b.jabatan).trim(),
+        String(b.nib).trim().toUpperCase(),
+        String(b.no_ktp).trim(),
+        String(b.tempat_lahir).trim(),
+        String(b.tanggal_lahir).trim(),
+        String(b.alamat).trim(),
+        String(b.no_hp).trim(),
+        b.jenis_kelamin || 'Laki-laki',
+        b.agama || 'Islam',
+        b.status_pernikahan || 'Belum Menikah',
+        String(b.bank || '').trim(),
+        String(b.no_rekening || '').trim(),
+        String(b.rekening_pribadi || '').trim(),
+        b.note === 'Handover' ? 'Handover' : 'BSM',
+        String(b.no_kpk_bpjstk || '').trim(),
+        String(b.no_jkn_bpjs_kes || '').trim()
+      );
+
+      const empId = Number(empRes.lastInsertRowid);
+      const countPkwt = db.prepare('SELECT COUNT(*) AS cnt FROM pkwt_contracts').get().cnt + 1;
+      const nomorSurat = String(b.pkwt1_nomor_surat || '').trim() || generateNomorSurat(office.kab_kota || office.kode_kantor, 1, tglMulai, countPkwt);
+
+      db.prepare(`
+        INSERT INTO pkwt_contracts (employee_id, pkwt_ke, nomor_surat, tanggal_mulai, durasi_bulan, tanggal_selesai, upah_pokok, uang_makan, keterangan)
+        VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
+      `).run(empId, nomorSurat, tglMulai, durasi, tglSelesai, upahPokok, uangMakan, String(b.pkwt1_keterangan || 'Kontrak Awal PKWT 1').trim());
+
+      const empRow = db.prepare('SELECT * FROM employees WHERE id = ?').get(empId);
+      const pkwtRows = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(empId);
+      recordTransaction({
+        action_type: 'INSERT',
+        entity_type: 'employee',
+        entity_id: empId,
+        actor,
+        summary: `Tambah karyawan: ${empRow.nama_karyawan} (${empRow.nib})`,
+        before_snapshot: null,
+        after_snapshot: { employee: empRow, pkwts: pkwtRows },
+      });
+      return { created: empRow, pkwts: pkwtRows };
+    }, 'employees');
+
+    res.locals.obs?.dbOps.push({ op: 'INSERT', table: 'employees+pkwt', id: created.id });
     recordAndBroadcast({
       event_type: 'employee_created',
       entity_type: 'employee',
-      entity_id: empId,
+      entity_id: created.id,
       employee_name: created.nama_karyawan,
       employee_nib: created.nib,
+      actor,
       summary: `Karyawan baru ditambahkan: ${created.nama_karyawan}`,
       details: `${created.jabatan} · ${office.nama_area} · PKWT 1 (${durasi} bln)`,
     });
@@ -1229,37 +1647,50 @@ app.put('/api/employees/:id', (req, res) => {
     if (!/^\d+([.-]\d+)*$/.test(cleanNib)) {
       return res.status(400).json({ error: 'NIB / NIK Kerja wajib berupa angka (diperbolehkan tanda titik pemisah, contoh: 20260401.0802).' });
     }
-    const info = db.prepare(`
-      UPDATE employees SET
-        office_id = ?, nama_karyawan = ?, jabatan = ?, nib = ?, no_ktp = ?,
-        tempat_lahir = ?, tanggal_lahir = ?, alamat = ?, no_hp = ?, jenis_kelamin = ?,
-        agama = ?, status_pernikahan = ?, bank = ?, no_rekening = ?, rekening_pribadi = ?,
-        note = ?, no_kpk_bpjstk = ?, no_jkn_bpjs_kes = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(
-      Number(b.office_id),
-      String(b.nama_karyawan).trim(),
-      String(b.jabatan).trim(),
-      String(b.nib).trim().toUpperCase(),
-      String(b.no_ktp).trim(),
-      String(b.tempat_lahir).trim(),
-      String(b.tanggal_lahir).trim(),
-      String(b.alamat).trim(),
-      String(b.no_hp).trim(),
-      b.jenis_kelamin || 'Laki-laki',
-      b.agama || 'Islam',
-      b.status_pernikahan || 'Belum Menikah',
-      String(b.bank || '').trim(),
-      String(b.no_rekening || '').trim(),
-      String(b.rekening_pribadi || '').trim(),
-      b.note === 'Handover' ? 'Handover' : 'BSM',
-      String(b.no_kpk_bpjstk || '').trim(),
-      String(b.no_jkn_bpjs_kes || '').trim(),
-      id
-    );
-    if (info.changes === 0) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
-
-    const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
+    const actor = req.authUser?.name || 'HR Admin';
+    const emp = runInTransaction(() => {
+      db.prepare(`
+        UPDATE employees SET
+          office_id = ?, nama_karyawan = ?, jabatan = ?, nib = ?, no_ktp = ?,
+          tempat_lahir = ?, tanggal_lahir = ?, alamat = ?, no_hp = ?, jenis_kelamin = ?,
+          agama = ?, status_pernikahan = ?, bank = ?, no_rekening = ?, rekening_pribadi = ?,
+          note = ?, no_kpk_bpjstk = ?, no_jkn_bpjs_kes = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        Number(b.office_id),
+        String(b.nama_karyawan).trim(),
+        String(b.jabatan).trim(),
+        String(b.nib).trim().toUpperCase(),
+        String(b.no_ktp).trim(),
+        String(b.tempat_lahir).trim(),
+        String(b.tanggal_lahir).trim(),
+        String(b.alamat).trim(),
+        String(b.no_hp).trim(),
+        b.jenis_kelamin || 'Laki-laki',
+        b.agama || 'Islam',
+        b.status_pernikahan || 'Belum Menikah',
+        String(b.bank || '').trim(),
+        String(b.no_rekening || '').trim(),
+        String(b.rekening_pribadi || '').trim(),
+        b.note === 'Handover' ? 'Handover' : 'BSM',
+        String(b.no_kpk_bpjstk || '').trim(),
+        String(b.no_jkn_bpjs_kes || '').trim(),
+        id
+      );
+      const after = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'employee',
+        entity_id: id,
+        actor,
+        summary: `Ubah data karyawan: ${after.nama_karyawan} (${after.nib})`,
+        before_snapshot: { employee: before },
+        after_snapshot: { employee: after },
+      });
+      return after;
+    }, 'employees');
+    if (!emp) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'UPDATE', table: 'employees', id });
     syncTableInBackground(db, 'resignations', 'employee_id');
     syncTableInBackground(db, 'resignation_history', 'id');
 
@@ -1295,20 +1726,41 @@ app.put('/api/employees/:id', (req, res) => {
 app.delete('/api/employees/:id', (req, res) => {
   try {
     const id = Number(req.params.id);
-    const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
-    if (!emp) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
-    db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+    const actor = req.authUser?.name || 'HR Admin';
+    const snapshot = runInTransaction(() => {
+      const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
+      if (!emp) return null;
+      const pkwts = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(id);
+      const resignation = db.prepare('SELECT * FROM resignations WHERE employee_id = ?').get(id) || null;
+      const resignation_history = db.prepare('SELECT * FROM resignation_history WHERE employee_id = ? ORDER BY id ASC').all(id);
+
+      db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+      const txId = recordTransaction({
+        action_type: 'DELETE',
+        entity_type: 'employee',
+        entity_id: id,
+        actor,
+        summary: `Hapus karyawan: ${emp.nama_karyawan} (${emp.nib})`,
+        before_snapshot: { employee: emp, pkwts, resignation, resignation_history },
+        after_snapshot: null,
+      });
+      return { emp, txId };
+    }, 'employees');
+
+    if (!snapshot) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'DELETE', table: 'employees', id, txId: snapshot.txId });
     deleteFromSupabaseInBackground('employees', 'id', id);
     recordAndBroadcast({
       event_type: 'employee_deleted',
       entity_type: 'employee',
       entity_id: id,
-      employee_name: emp.nama_karyawan,
-      employee_nib: emp.nib,
-      summary: `Data karyawan dihapus permanen: ${emp.nama_karyawan}`,
-      details: `${emp.nib} · ${emp.jabatan}`,
+      employee_name: snapshot.emp.nama_karyawan,
+      employee_nib: snapshot.emp.nib,
+      actor,
+      summary: `Data karyawan dihapus permanen: ${snapshot.emp.nama_karyawan}`,
+      details: `${snapshot.emp.nib} · ${snapshot.emp.jabatan} · Undo TX: ${snapshot.txId}`,
     });
-    res.json({ deleted: true });
+    res.json({ deleted: true, tx_id: snapshot.txId });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1342,22 +1794,35 @@ app.post('/api/employees/:id/pkwt', (req, res) => {
     const upahVal = Number(upah_pokok ?? settings.default_upah_pokok);
     const makanVal = Number(uang_makan ?? settings.default_uang_makan);
 
-    const ins = db.prepare(`
-      INSERT INTO pkwt_contracts (employee_id, pkwt_ke, nomor_surat, tanggal_mulai, durasi_bulan, tanggal_selesai, upah_pokok, uang_makan, keterangan)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      employeeId,
-      nextKe,
-      noSurat,
-      String(tanggal_mulai).trim(),
-      durasi,
-      endIso,
-      upahVal,
-      makanVal,
-      String(keterangan || `Perpanjangan PKWT ${nextKe}`).trim()
-    );
-
-    const createdPkwt = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(ins.lastInsertRowid);
+    const actor = req.authUser?.name || 'HR Admin';
+    const createdPkwt = runInTransaction(() => {
+      const ins = db.prepare(`
+        INSERT INTO pkwt_contracts (employee_id, pkwt_ke, nomor_surat, tanggal_mulai, durasi_bulan, tanggal_selesai, upah_pokok, uang_makan, keterangan)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        employeeId,
+        nextKe,
+        noSurat,
+        String(tanggal_mulai).trim(),
+        durasi,
+        endIso,
+        upahVal,
+        makanVal,
+        String(keterangan || `Perpanjangan PKWT ${nextKe}`).trim()
+      );
+      const row = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(ins.lastInsertRowid);
+      recordTransaction({
+        action_type: 'INSERT',
+        entity_type: 'pkwt',
+        entity_id: row.id,
+        actor,
+        summary: `Tambah PKWT ${nextKe}: ${emp.nama_karyawan} (${noSurat})`,
+        before_snapshot: null,
+        after_snapshot: { pkwt: row },
+      });
+      return row;
+    }, 'pkwt_contracts');
+    res.locals.obs?.dbOps.push({ op: 'INSERT', table: 'pkwt_contracts', id: createdPkwt.id });
     const pkwts = db.prepare('SELECT * FROM pkwt_contracts WHERE employee_id = ? ORDER BY pkwt_ke ASC').all(employeeId);
     const resign = db.prepare('SELECT * FROM resignations WHERE employee_id = ?').get(employeeId);
     const history = db.prepare('SELECT * FROM resignation_history WHERE employee_id = ? ORDER BY id DESC').all(employeeId);
@@ -1388,21 +1853,37 @@ app.put('/api/pkwt/:pkwtId', (req, res) => {
     const { nomor_surat, tanggal_mulai, durasi_bulan, tanggal_selesai, upah_pokok, uang_makan, keterangan } = req.body;
     const durasi = Math.max(1, Number(durasi_bulan));
     const endIso = tanggal_selesai || addMonthsISO(tanggal_mulai, durasi);
-    const info = db.prepare(`
-      UPDATE pkwt_contracts SET nomor_surat = ?, tanggal_mulai = ?, durasi_bulan = ?, tanggal_selesai = ?, upah_pokok = ?, uang_makan = ?, keterangan = ?
-      WHERE id = ?
-    `).run(
-      nomor_surat,
-      tanggal_mulai,
-      durasi,
-      endIso,
-      Number(upah_pokok ?? 2386305),
-      Number(uang_makan ?? 20000),
-      keterangan || '',
-      pkwtId
-    );
-    if (info.changes === 0) return res.status(404).json({ error: 'Data PKWT tidak ditemukan.' });
-    const updatedPkwt = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(pkwtId);
+    const actor = req.authUser?.name || 'HR Admin';
+    const updatedPkwt = runInTransaction(() => {
+      const before = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(pkwtId);
+      if (!before) return null;
+      db.prepare(`
+        UPDATE pkwt_contracts SET nomor_surat = ?, tanggal_mulai = ?, durasi_bulan = ?, tanggal_selesai = ?, upah_pokok = ?, uang_makan = ?, keterangan = ?
+        WHERE id = ?
+      `).run(
+        nomor_surat,
+        tanggal_mulai,
+        durasi,
+        endIso,
+        Number(upah_pokok ?? 2386305),
+        Number(uang_makan ?? 20000),
+        keterangan || '',
+        pkwtId
+      );
+      const after = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(pkwtId);
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'pkwt',
+        entity_id: pkwtId,
+        actor,
+        summary: `Ubah PKWT ${after.pkwt_ke}: ${after.nomor_surat}`,
+        before_snapshot: { pkwt: before },
+        after_snapshot: { pkwt: after },
+      });
+      return after;
+    }, 'pkwt_contracts');
+    if (!updatedPkwt) return res.status(404).json({ error: 'Data PKWT tidak ditemukan.' });
+    res.locals.obs?.dbOps.push({ op: 'UPDATE', table: 'pkwt_contracts', id: pkwtId });
     const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(updatedPkwt.employee_id);
     recordAndBroadcast({
       event_type: 'pkwt_updated',
@@ -1410,6 +1891,7 @@ app.put('/api/pkwt/:pkwtId', (req, res) => {
       entity_id: pkwtId,
       employee_name: emp?.nama_karyawan || '',
       employee_nib: emp?.nib || '',
+      actor,
       summary: `Kontrak PKWT ${updatedPkwt.pkwt_ke} diperbarui: ${emp?.nama_karyawan || ''}`,
       details: `${updatedPkwt.nomor_surat} · ${updatedPkwt.tanggal_mulai} s.d. ${updatedPkwt.tanggal_selesai}`,
     });
@@ -1423,24 +1905,39 @@ app.put('/api/pkwt/:pkwtId', (req, res) => {
 app.delete('/api/pkwt/:pkwtId', (req, res) => {
   try {
     const pkwtId = Number(req.params.pkwtId);
-    const target = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(pkwtId);
-    if (!target) return res.status(404).json({ error: 'PKWT tidak ditemukan.' });
-    if (target.pkwt_ke === 1) {
-      return res.status(400).json({ error: 'PKWT 1 tidak dapat dihapus karena menjadi sumber Join Date karyawan.' });
-    }
-    const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(target.employee_id);
-    db.prepare('DELETE FROM pkwt_contracts WHERE id = ?').run(pkwtId);
+    const actor = req.authUser?.name || 'HR Admin';
+    const result = runInTransaction(() => {
+      const target = db.prepare('SELECT * FROM pkwt_contracts WHERE id = ?').get(pkwtId);
+      if (!target) return { notFound: true };
+      if (target.pkwt_ke === 1) return { forbidden: true };
+      const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(target.employee_id);
+      db.prepare('DELETE FROM pkwt_contracts WHERE id = ?').run(pkwtId);
+      const txId = recordTransaction({
+        action_type: 'DELETE',
+        entity_type: 'pkwt',
+        entity_id: pkwtId,
+        actor,
+        summary: `Hapus PKWT ${target.pkwt_ke}: ${emp?.nama_karyawan || ''} (${target.nomor_surat})`,
+        before_snapshot: { pkwt: target },
+        after_snapshot: null,
+      });
+      return { target, emp, txId };
+    }, 'pkwt_contracts');
+    if (result.notFound) return res.status(404).json({ error: 'PKWT tidak ditemukan.' });
+    if (result.forbidden) return res.status(400).json({ error: 'PKWT 1 tidak dapat dihapus karena menjadi sumber Join Date karyawan.' });
+    res.locals.obs?.dbOps.push({ op: 'DELETE', table: 'pkwt_contracts', id: pkwtId, txId: result.txId });
     deleteFromSupabaseInBackground('pkwt_contracts', 'id', pkwtId);
     recordAndBroadcast({
       event_type: 'pkwt_deleted',
       entity_type: 'pkwt',
       entity_id: pkwtId,
-      employee_name: emp?.nama_karyawan || '',
-      employee_nib: emp?.nib || '',
-      summary: `Riwayat PKWT ${target.pkwt_ke} dihapus: ${emp?.nama_karyawan || ''}`,
-      details: target.nomor_surat,
+      employee_name: result.emp?.nama_karyawan || '',
+      employee_nib: result.emp?.nib || '',
+      actor,
+      summary: `Riwayat PKWT ${result.target.pkwt_ke} dihapus: ${result.emp?.nama_karyawan || ''}`,
+      details: `${result.target.nomor_surat} · Undo TX: ${result.txId}`,
     });
-    res.json({ deleted: true });
+    res.json({ deleted: true, tx_id: result.txId });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1480,17 +1977,31 @@ app.post('/api/employees/resign', (req, res) => {
       `);
 
       const list = [];
+      const beforeItems = [];
       for (const rawId of employee_ids) {
         const id = Number(rawId);
         const emp = db.prepare('SELECT * FROM employees WHERE id = ?').get(id);
         if (!emp) continue;
+        const prevResign = db.prepare('SELECT * FROM resignations WHERE employee_id = ?').get(id) || null;
+        beforeItems.push({ employee: emp, resignation: prevResign });
         updateEmp.run(id);
         upsertResign.run(id, kategori, tgl, alasanStr, ketStr, actor);
         insertHist.run(id, kategori, tgl, alasanStr, ketStr, actor);
         list.push(emp);
       }
+      if (beforeItems.length > 0) {
+        recordTransaction({
+          action_type: 'RESIGN',
+          entity_type: 'resignation',
+          entity_id: beforeItems[0].employee.id,
+          actor,
+          summary: `Proses keluar (${kategori}) untuk ${beforeItems.length} karyawan`,
+          before_snapshot: { items: beforeItems },
+          after_snapshot: { kategori_keluar: kategori, tanggal_resign: tgl },
+        });
+      }
       return list;
-    });
+    }, 'resignations');
 
     for (const emp of processedEmps) {
       recordAndBroadcast({
@@ -1543,6 +2054,17 @@ app.put('/api/resignations/:employeeId', (req, res) => {
         WHERE employee_id = ?
       `).run(kategori, tgl, alasanStr, ketStr, actor, employeeId);
 
+      const afterResign = db.prepare('SELECT * FROM resignations WHERE employee_id = ?').get(employeeId);
+      recordTransaction({
+        action_type: 'UPDATE',
+        entity_type: 'resignation',
+        entity_id: employeeId,
+        actor,
+        summary: `Ubah data keluar: ${emp.nama_karyawan} (${kategori})`,
+        before_snapshot: { items: [{ employee: emp, resignation: existing }] },
+        after_snapshot: { items: [{ employee: emp, resignation: afterResign }] },
+      });
+
       const latestHist = db
         .prepare("SELECT id FROM resignation_history WHERE employee_id = ? AND status_riwayat = 'aktif_keluar' ORDER BY id DESC LIMIT 1")
         .get(employeeId);
@@ -1553,7 +2075,7 @@ app.put('/api/resignations/:employeeId', (req, res) => {
           WHERE id = ?
         `).run(kategori, tgl, alasanStr, ketStr, actor, latestHist.id);
       }
-    });
+    }, 'resignations');
 
     recordAndBroadcast({
       event_type: 'resign_updated',
@@ -1622,7 +2144,16 @@ app.post('/api/employees/:id/restore', (req, res) => {
       }
 
       db.prepare('DELETE FROM resignations WHERE employee_id = ?').run(id);
-    });
+      recordTransaction({
+        action_type: 'RESTORE',
+        entity_type: 'resignation',
+        entity_id: id,
+        actor,
+        summary: `Batalkan status keluar: ${emp.nama_karyawan} (${emp.nib})`,
+        before_snapshot: { items: [{ employee: emp, resignation: currentResign || null }] },
+        after_snapshot: { status_karyawan: 'aktif' },
+      });
+    }, 'resignations');
 
     recordAndBroadcast({
       event_type: 'resign_cancelled',
@@ -1757,6 +2288,11 @@ app.all('/api/*', (req, res) => {
   res.status(404).json({ error: `Endpoint API tidak ditemukan: ${req.method} ${req.originalUrl}` });
 });
 
+app.use((err, _req, res, _next) => {
+  console.error('[ONE BSM API UNHANDLED ERROR]', err);
+  res.status(err?.status || 500).json({ error: err?.message || 'Terjadi kesalahan internal pada server.' });
+});
+
 const distDir = path.resolve(process.cwd(), 'dist');
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir));
@@ -1765,6 +2301,12 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`[ONE BSM API] Running on http://localhost:${PORT} (SQLite active)`);
+hydrateFromSupabaseIfEmpty(db).then((res) => {
+  if (res.hydrated) {
+    console.log('[ONE BSM API] Hydrated from Supabase:', res.counts);
+  }
+  startBackupScheduler();
+  app.listen(PORT, () => {
+    console.log(`[ONE BSM API] Running on http://localhost:${PORT} (SQLite + Supabase sync + TX Rollback active)`);
+  });
 });

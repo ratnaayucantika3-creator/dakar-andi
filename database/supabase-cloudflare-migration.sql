@@ -104,3 +104,82 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO service_role;
 
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+
+-- 11. Tabel transaksi database & snapshot rollback (undo delete/update/insert)
+CREATE TABLE IF NOT EXISTS public.db_transactions (
+  id               SERIAL PRIMARY KEY,
+  tx_id            VARCHAR(64)  NOT NULL UNIQUE,
+  action_type      VARCHAR(24)  NOT NULL,
+  entity_type      VARCHAR(40)  NOT NULL,
+  entity_id        INTEGER,
+  actor            VARCHAR(140) NOT NULL DEFAULT 'HR Admin',
+  summary          TEXT         NOT NULL DEFAULT '',
+  before_snapshot  JSONB,
+  after_snapshot   JSONB,
+  rolled_back      BOOLEAN      NOT NULL DEFAULT FALSE,
+  rolled_back_at   TIMESTAMPTZ,
+  rolled_back_by   VARCHAR(140) NOT NULL DEFAULT '',
+  archived_to_file VARCHAR(255) NOT NULL DEFAULT '',
+  created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_db_tx_created ON public.db_transactions(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_db_tx_entity ON public.db_transactions(entity_type, entity_id);
+
+-- 12. Tabel sync_state (1 baris) untuk ETag / conditional fetch agar request hemat
+--     Setiap perubahan di tabel inti otomatis menaikkan version lewat trigger Postgres
+CREATE TABLE IF NOT EXISTS public.sync_state (
+  id         INTEGER PRIMARY KEY DEFAULT 1,
+  version    BIGINT      NOT NULL DEFAULT 1,
+  last_table VARCHAR(60) NOT NULL DEFAULT 'init',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO public.sync_state (id, version, last_table)
+VALUES (1, 1, 'init')
+ON CONFLICT (id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.bsm_bump_sync_version()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  INSERT INTO public.sync_state (id, version, last_table, updated_at)
+  VALUES (1, 2, TG_TABLE_NAME, NOW())
+  ON CONFLICT (id) DO UPDATE
+    SET version = public.sync_state.version + 1,
+        last_table = TG_TABLE_NAME,
+        updated_at = NOW();
+  RETURN NULL;
+END;
+$$;
+
+DO $$
+DECLARE
+  tbl TEXT;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY[
+    'offices',
+    'employees',
+    'pkwt_contracts',
+    'resignations',
+    'resignation_history',
+    'positions',
+    'religions',
+    'app_settings'
+  ]
+  LOOP
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_bsm_sync_%I ON public.%I;', tbl, tbl);
+    EXECUTE format(
+      'CREATE TRIGGER trg_bsm_sync_%I AFTER INSERT OR UPDATE OR DELETE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.bsm_bump_sync_version();',
+      tbl, tbl
+    );
+  END LOOP;
+END;
+$$;
+
+GRANT ALL ON TABLE public.db_transactions, public.sync_state TO service_role;
+GRANT USAGE, SELECT ON SEQUENCE public.db_transactions_id_seq TO service_role;
+REVOKE ALL ON TABLE public.db_transactions, public.sync_state FROM anon, authenticated;
+

@@ -465,7 +465,6 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
 </body>
 </html>`;
 
-    // Hidden iframe print (never blocked by popup blockers, waits cleanly for logo image)
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
     iframe.style.right = '0';

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Building2, Edit3, MapPin, Phone, Plus, Trash2, UserCheck, X } from 'lucide-react';
 import type { AppSettings, Office } from '../types';
 import { PaginationBar } from './PaginationBar';
-import { SaasFilterBar, type ActiveFilterTag } from './SaasFilterBar';
+import { SaasFilterBar, type ActiveFilterTag, type SearchSuggestion } from './SaasFilterBar';
 
 interface OfficesViewProps {
   offices: Office[];
@@ -93,6 +93,18 @@ export const OfficesView: React.FC<OfficesViewProps> = ({
     return filteredOffices.slice(start, start + pageSize);
   }, [filteredOffices, safePage, pageSize]);
 
+  const officeSuggestions = useMemo<SearchSuggestion[]>(
+    () =>
+      offices.map((o) => ({
+        id: `off-${o.id}`,
+        label: `[${o.kode_kantor}] ${o.nama_area}`,
+        sublabel: `${o.kab_kota} · Kacab: ${o.nama_pimpinan}`,
+        category: `${o.total_aktif ?? 0} MP`,
+        value: o.nama_area,
+      })),
+    [offices]
+  );
+
   const activeTags: ActiveFilterTag[] = search.trim()
     ? [{ key: 'q', label: `Cari: "${search.trim()}"`, onRemove: () => setSearch('') }]
     : [];
@@ -157,6 +169,7 @@ export const OfficesView: React.FC<OfficesViewProps> = ({
         search={search}
         onSearchChange={setSearch}
         searchPlaceholder="Cari kode kantor, nama area, cabang, pimpinan Kacab, kota..."
+        suggestions={officeSuggestions}
         sortOptions={[
           { value: 'nama', label: 'Nama Area' },
           { value: 'kode', label: 'Kode Kantor' },

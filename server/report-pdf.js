@@ -78,7 +78,6 @@ export function buildReportPdfBuffer(payload) {
 
     const logoPath = loadLogoPath();
 
-    // 1. Rounded Header Banner Card
     const headerY = marginTop;
     const headerH = 58;
     doc.save();
@@ -114,7 +113,6 @@ export function buildReportPdfBuffer(payload) {
         .text(subText, titleLeft, headerY + 32, { width: titleW, ellipsis: true, lineBreak: false });
     }
 
-    // Rounded metadata box on right
     doc.save();
     doc.roundedRect(metaBoxX, headerY + 7, metaBoxW, headerH - 14, 8).fillAndStroke('#ffffff', '#dbe7f6');
     doc.restore();
@@ -124,7 +122,6 @@ export function buildReportPdfBuffer(payload) {
     doc.text(`Area: ${officeLabel}`, metaBoxX + 9, headerY + 24, { width: metaBoxW - 18, ellipsis: true, lineBreak: false });
     doc.text(`Oleh: ${printedBy}`, metaBoxX + 9, headerY + 36, { width: metaBoxW - 18, ellipsis: true, lineBreak: false });
 
-    // 2. 4 Rounded Summary KPI Cards
     let cursorY = headerY + headerH + 10;
     if (summaryCards.length > 0) {
       const cardGap = 8;
@@ -151,7 +148,6 @@ export function buildReportPdfBuffer(payload) {
       cursorY += cardH + 12;
     }
 
-    // 3. Column Width Allocation
     const noColW = 24;
     const availW = contentW - noColW;
     const weights = columns.map(getColumnWeight);
@@ -168,7 +164,6 @@ export function buildReportPdfBuffer(payload) {
     const drawTableHeader = (y) => {
       doc.save();
       doc.roundedRect(marginX, y, contentW, tableHeaderH, 8).fill('#0042a6');
-      // Square off bottom corners slightly so rows join seamlessly while keeping top cleanly rounded
       doc.rect(marginX, y + tableHeaderH - 6, contentW, 6).fill('#0042a6');
       doc.restore();
 
@@ -224,7 +219,6 @@ export function buildReportPdfBuffer(payload) {
         const row = rows[rIdx];
         const cells = Array.isArray(row.cells) ? row.cells : [];
 
-        // Measure dynamic row height so no text ever overlaps or gets clipped
         doc.font('Helvetica').fontSize(fontSize);
         let rowH = 17;
         for (let cIdx = 0; cIdx < columns.length; cIdx++) {
@@ -236,7 +230,6 @@ export function buildReportPdfBuffer(payload) {
         }
         rowH = Math.min(rowH, 68);
 
-        // Page break with repeating rounded header
         if (cursorY + rowH > maxY) {
           drawPageTableFrame(sectionTableTop, cursorY);
           doc.addPage({ size, margins: { top: marginTop, bottom: marginBottom, left: marginX, right: marginX } });
@@ -244,26 +237,22 @@ export function buildReportPdfBuffer(payload) {
           cursorY = drawTableHeader(marginTop);
         }
 
-        // Alternating zebra row fill
         if (rIdx % 2 === 1) {
           doc.save();
           doc.rect(marginX + 0.5, cursorY, contentW - 1, rowH).fill('#f8fbff');
           doc.restore();
         }
 
-        // Bottom hairline divider
         doc.save();
         doc.strokeColor('#e7eef6').lineWidth(0.5).moveTo(marginX, cursorY + rowH).lineTo(marginX + contentW, cursorY + rowH).stroke();
         doc.restore();
 
-        // Row number
         doc
           .fillColor('#64748b')
           .font('Helvetica')
           .fontSize(fontSize)
           .text(String(rIdx + 1), marginX + 2, cursorY + cellPadY, { width: noColW - 4, align: 'center' });
 
-        // Data cells
         let x = marginX + noColW;
         for (let cIdx = 0; cIdx < columns.length; cIdx++) {
           const col = columns[cIdx];
@@ -310,7 +299,6 @@ export function buildReportPdfBuffer(payload) {
       drawPageTableFrame(sectionTableTop, cursorY);
     }
 
-    // 4. Rounded Footer with Page Numbers across all pages
     const pageRange = doc.bufferedPageRange();
     const totalPages = pageRange.count;
     for (let i = 0; i < totalPages; i++) {

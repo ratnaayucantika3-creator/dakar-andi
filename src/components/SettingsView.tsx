@@ -6,15 +6,20 @@ import {
   CheckCircle2,
   Clock,
   Crown,
+  Database,
+  Download,
   Edit3,
   ExternalLink,
   FileSignature,
   Globe2,
+  HardDrive,
+  History,
   KeyRound,
   Lock,
   MapPin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Shield,
   Sliders,
@@ -26,7 +31,16 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AppSettings, AuthUser, Office, PositionItem, ReligionItem } from '../types';
+import type {
+  AppSettings,
+  AuthUser,
+  Office,
+  PositionItem,
+  ReligionItem,
+  TransactionLogItem,
+  TransactionStorageStatus,
+} from '../types';
+import { AutocompleteCombobox } from './AutocompleteCombobox';
 import { RupiahInput } from './RupiahInput';
 
 interface SettingsViewProps {
@@ -39,6 +53,7 @@ interface SettingsViewProps {
   onPositionsChanged: () => Promise<void>;
   onReligionsChanged: () => Promise<void>;
   onOfficesChanged?: () => Promise<void>;
+  onDataChanged?: () => Promise<void>;
   onOpenOffices?: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -55,6 +70,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPositionsChanged,
   onReligionsChanged,
   onOfficesChanged,
+  onDataChanged,
   onOpenOffices,
   onNotify,
 }) => {
@@ -117,7 +133,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
 
+  const [txItems, setTxItems] = useState<TransactionLogItem[]>([]);
+  const [txStorage, setTxStorage] = useState<TransactionStorageStatus | null>(null);
+  const [txLoading, setTxLoading] = useState(false);
+  const [txFilter, setTxFilter] = useState<string>('all');
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [backingUpTx, setBackingUpTx] = useState(false);
+
   const isMaster = authUser.role === 'master';
+
+  const loadTransactions = async (entityFilter = txFilter) => {
+    setTxLoading(true);
+    try {
+      const res = await api.getTransactions(50, entityFilter);
+      setTxItems(res.items || []);
+      setTxStorage(res.storage || null);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memuat riwayat transaksi.', 'error');
+    } finally {
+      setTxLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadTransactions(txFilter);
+  }, [txFilter]);
+
+  const handleRollbackTx = async (tx: TransactionLogItem) => {
+    if (!window.confirm(`Rollback transaksi ${tx.tx_id}?\n"${tx.summary}"\n\nData akan dikembalikan ke kondisi sebelum aksi ini dilakukan.`)) {
+      return;
+    }
+    setRollingBackId(tx.tx_id);
+    try {
+      const res = await api.rollbackTransaction(tx.tx_id);
+      onNotify(`Rollback berhasil: ${res.summary}`);
+      await loadTransactions(txFilter);
+      if (onDataChanged) await onDataChanged();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal melakukan rollback transaksi.', 'error');
+    } finally {
+      setRollingBackId(null);
+    }
+  };
+
+  const handleBackupTransactions = async () => {
+    setBackingUpTx(true);
+    try {
+      const res = await api.runTransactionBackup(true);
+      if (res.status) setTxStorage(res.status);
+      if (res.backupDoc && res.filename) {
+        const blob = new Blob([JSON.stringify(res.backupDoc, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = res.filename;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      await loadTransactions(txFilter);
+      onNotify(`Backup transaksi selesai (${res.filename || 'tersimpan'}, ${res.archivedCount ?? 0} transaksi).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal membuat backup transaksi.', 'error');
+    } finally {
+      setBackingUpTx(false);
+    }
+  };
 
   useEffect(() => {
     setForm(settings);
@@ -879,11 +959,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
-            <input
+            <AutocompleteCombobox
+              options={offices.map((o) => ({
+                id: `set-off-${o.id}`,
+                label: `[${o.kode_kantor}] ${o.nama_area}`,
+                sublabel: `${o.kab_kota} · Min ${o.min_manpower ?? 0} MP`,
+                category: `${o.total_aktif ?? 0} Aktif`,
+                value: o.nama_area,
+              }))}
               value={areaSearch}
-              onChange={(e) => setAreaSearch(e.target.value)}
+              onChange={setAreaSearch}
               placeholder="Cari cabang atau kode kantor..."
-              className="fl-input !py-1.5 text-xs"
+              openOnFocus
+              compact
+              ariaLabel="Cari cabang minimal manpower"
             />
 
             <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
@@ -1236,6 +1325,211 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </form>
           </div>
+        </div>
+      </div>
+
+      <div className="fl-panel space-y-4 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3" style={{ borderBottom: '1px solid var(--line)' }}>
+          <div className="flex items-center gap-2.5">
+            <div
+              className="flex h-9 w-9 items-center justify-center rounded-xl"
+              style={{ background: 'var(--brand-blue-soft)', color: 'var(--brand-blue)' }}
+            >
+              <History className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="font-display text-sm font-bold" style={{ color: 'var(--text)' }}>
+                Transaksi Database, Rollback &amp; Backup Otomatis
+              </h3>
+              <p className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+                Pulihkan data yang tidak sengaja terhapus dengan 1-klik rollback, dan arsipkan log transaksi ke file otomatis setelah 30 hari atau saat disk penuh.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadTransactions(txFilter)}
+              disabled={txLoading}
+              className="fl-btn fl-btn-secondary !px-2.5 !py-1.5 !text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${txLoading ? 'animate-spin' : ''}`} /> Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleBackupTransactions()}
+              disabled={backingUpTx}
+              className="fl-btn fl-btn-primary !px-3 !py-1.5 !text-xs"
+            >
+              <Database className="h-3.5 w-3.5" />
+              {backingUpTx ? 'Membuat Backup...' : 'Backup Transaksi Sekarang'}
+            </button>
+          </div>
+        </div>
+
+        {txStorage && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="fl-panel-muted p-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold" style={{ color: 'var(--text-3)' }}>
+                <span>Total Log Transaksi</span>
+                <History className="h-3.5 w-3.5" />
+              </div>
+              <div className="mt-1 font-display text-xl font-bold font-mono-num" style={{ color: 'var(--text)' }}>
+                {txStorage.totalTransactions}
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+                Usia &gt; 30 hari: <strong style={{ color: txStorage.olderThan30DaysCount > 0 ? 'var(--yellow-text)' : 'var(--text-2)' }}>{txStorage.olderThan30DaysCount}</strong>
+              </div>
+            </div>
+
+            <div className="fl-panel-muted p-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold" style={{ color: 'var(--text-3)' }}>
+                <span>Kapasitas Disk &amp; DB</span>
+                <HardDrive className="h-3.5 w-3.5" />
+              </div>
+              <div className="mt-1 font-display text-xl font-bold font-mono-num" style={{ color: 'var(--text)' }}>
+                {txStorage.runtime === 'local-sqlite' ? `${txStorage.dbSizeMb} MB` : 'Cloud'}
+              </div>
+              <div className="text-[11px]" style={{ color: txStorage.disk.lowSpace ? 'var(--red-text)' : 'var(--text-3)' }}>
+                {txStorage.runtime === 'local-sqlite'
+                  ? `Sisa disk ${txStorage.disk.freePct}% · Batas DB ${txStorage.dbThresholdMb} MB`
+                  : 'Supabase Cloud + Download JSON'}
+              </div>
+            </div>
+
+            <div className="fl-panel-muted p-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold" style={{ color: 'var(--text-3)' }}>
+                <span>Status Auto-Backup</span>
+                <Database className="h-3.5 w-3.5" />
+              </div>
+              <div className="mt-1.5">
+                <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${txStorage.needsBackup ? 'badge-kuning' : 'badge-hijau'}`}>
+                  {txStorage.needsBackup ? `Perlu Backup (${txStorage.triggerReason})` : 'Aman Terkendali'}
+                </span>
+              </div>
+              <div className="mt-1 truncate text-[11px]" style={{ color: 'var(--text-3)' }}>
+                {txStorage.backupDir}
+              </div>
+            </div>
+
+            <div className="fl-panel-muted p-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold" style={{ color: 'var(--text-3)' }}>
+                <span>Arsip File Backup</span>
+                <Download className="h-3.5 w-3.5" />
+              </div>
+              {txStorage.files.length === 0 ? (
+                <div className="mt-2 text-[11px]" style={{ color: 'var(--text-3)' }}>
+                  Belum ada arsip file lokal. Klik Backup untuk ekspor.
+                </div>
+              ) : (
+                <div className="mt-1.5 space-y-1 max-h-14 overflow-y-auto">
+                  {txStorage.files.slice(0, 3).map((f) => (
+                    <a
+                      key={f.filename}
+                      href={api.getTransactionBackupDownloadUrl(f.filename)}
+                      className="flex items-center justify-between text-[11px] font-medium hover:underline"
+                      style={{ color: 'var(--brand-blue)' }}
+                    >
+                      <span className="truncate">{f.filename}</span>
+                      <span className="font-mono-num ml-2 shrink-0">{Math.max(1, Math.round(f.sizeBytes / 1024))} KB</span>
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            ['all', 'Semua'],
+            ['employee', 'Karyawan'],
+            ['pkwt', 'PKWT'],
+            ['office', 'Kantor'],
+            ['resignation', 'Resign'],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setTxFilter(key)}
+              className={`rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                txFilter === key ? 'fl-btn-primary' : 'fl-btn-secondary'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="overflow-x-auto rounded-lg" style={{ border: '1px solid var(--line)' }}>
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--line)', color: 'var(--text-3)' }}>
+                <th className="px-3 py-2 font-semibold">ID Transaksi</th>
+                <th className="px-3 py-2 font-semibold">Aksi</th>
+                <th className="px-3 py-2 font-semibold">Ringkasan Perubahan</th>
+                <th className="px-3 py-2 font-semibold">Oleh &amp; Waktu</th>
+                <th className="px-3 py-2 text-right font-semibold">Rollback</th>
+              </tr>
+            </thead>
+            <tbody>
+              {txItems.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center" style={{ color: 'var(--text-3)' }}>
+                    Belum ada log transaksi yang tercatat. Setiap tambah/ubah/hapus data otomatis direkam di sini.
+                  </td>
+                </tr>
+              ) : (
+                txItems.map((tx) => (
+                  <tr key={tx.tx_id} style={{ borderBottom: '1px solid var(--line)' }}>
+                    <td className="px-3 py-2 font-mono-num text-[11px]" style={{ color: 'var(--text-3)' }}>
+                      {tx.tx_id}
+                    </td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                          tx.action_type === 'DELETE'
+                            ? 'badge-merah'
+                            : tx.action_type === 'INSERT'
+                              ? 'badge-hijau'
+                              : 'badge-kuning'
+                        }`}
+                      >
+                        {tx.action_type} · {tx.entity_type}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 font-medium" style={{ color: 'var(--text)' }}>
+                      {tx.summary}
+                    </td>
+                    <td className="px-3 py-2 text-[11px]" style={{ color: 'var(--text-3)' }}>
+                      <div>{tx.actor}</div>
+                      <div className="font-mono-num">{new Date(tx.created_at.includes('T') ? tx.created_at : `${tx.created_at.replace(' ', 'T')}Z`).toLocaleString('id-ID')}</div>
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {tx.rolled_back ? (
+                        <span className="badge-hijau inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold">
+                          <Check className="h-3 w-3" /> Sudah Rollback
+                        </span>
+                      ) : tx.can_rollback ? (
+                        <button
+                          type="button"
+                          disabled={rollingBackId === tx.tx_id}
+                          onClick={() => void handleRollbackTx(tx)}
+                          className="fl-btn fl-btn-secondary !px-2.5 !py-1 !text-[11px]"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {rollingBackId === tx.tx_id ? 'Memulihkan...' : 'Rollback'}
+                        </button>
+                      ) : (
+                        <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>-</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

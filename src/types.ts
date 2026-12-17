@@ -242,3 +242,60 @@ export interface AppSettings {
 }
 
 export type ActiveTab = 'dashboard' | 'karyawan' | 'cetak-pkwt' | 'resign' | 'kantor' | 'pengaturan';
+
+export interface TransactionLogItem {
+  id: number;
+  tx_id: string;
+  action_type: 'INSERT' | 'UPDATE' | 'DELETE' | 'RESIGN' | 'RESTORE' | string;
+  entity_type: string;
+  entity_id: number | null;
+  actor: string;
+  summary: string;
+  rolled_back: boolean;
+  can_rollback: boolean;
+  rolled_back_at: string | null;
+  rolled_back_by: string;
+  archived_to_file?: string;
+  created_at: string;
+}
+
+export interface TransactionBackupFile {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface TransactionStorageStatus {
+  runtime: 'local-sqlite' | 'cloudflare-pages' | string;
+  backupDir: string;
+  disk: {
+    totalBytes: number;
+    freeBytes: number;
+    usedBytes: number;
+    freePct: number;
+    usedPct: number;
+    lowSpace: boolean;
+  };
+  dbSizeMb: number;
+  dbThresholdMb: number;
+  totalTransactions: number;
+  olderThan30DaysCount: number;
+  oldestTransactionAt: string | null;
+  needsBackup: boolean;
+  triggerReason: string | null;
+  files: TransactionBackupFile[];
+}
+
+export interface BootstrapPayload {
+  syncVersion: number;
+  etag: string;
+  runtime: 'local-sqlite' | 'cloudflare-pages' | string;
+  offices: Office[];
+  employees: Employee[];
+  pkwts: PkwtListItem[];
+  dashboard: DashboardData;
+  activities: ActivityLog[];
+  settings: AppSettings;
+  positions: PositionItem[];
+  religions: ReligionItem[];
+}

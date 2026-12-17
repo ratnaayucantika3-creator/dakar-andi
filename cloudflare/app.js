@@ -17,8 +17,10 @@ import {
 } from './domain.js';
 import { buildPkwtDocxBytes } from './pkwt-docx.js';
 import {
+  broadcastSupabaseChange,
   getSupabaseConfig,
   getSupabaseStatus,
+  getSupabaseSyncState,
   isMissingColumnError,
   isMissingTableError,
   isUniqueViolation,
@@ -30,6 +32,14 @@ import {
   sbUpdate,
   sbUpsert,
 } from './supabase-client.js';
+import {
+  buildCfDashboardPayload,
+  exportCfTransactionBackup,
+  getCfStorageStatus,
+  listCfTransactions,
+  recordCfTransaction,
+  rollbackCfTransaction,
+} from './tx-service.js';
 
 const MAX_MASTER_ACCOUNTS = 2;
 const VALID_EXIT_CATEGORIES = [
@@ -42,6 +52,40 @@ const VALID_EXIT_CATEGORIES = [
 
 function eq(val) {
   return `eq.${val}`;
+}
+
+const SENSITIVE_KEYS = new Set(['password', 'current_password', 'new_password', 'password_hash', 'token', 'access_token']);
+
+function sanitizeLogValue(val, depth = 0) {
+  if (val === null || val === undefined || depth > 2) return val;
+  if (typeof val === 'string') return val.length > 120 ? `${val.slice(0, 120)}...` : val;
+  if (Array.isArray(val)) return { count: val.length };
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = SENSITIVE_KEYS.has(k) ? '[REDACTED]' : sanitizeLogValue(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+function notifyRealtimeChange(c, table, action, entityId = null) {
+  const task = broadcastSupabaseChange(c.env, {
+    table,
+    action,
+    entityId,
+    actor: c.get('authUser')?.name || 'System',
+  });
+  if (c.executionCtx?.waitUntil) {
+    c.executionCtx.waitUntil(task);
+  }
+}
+
+function pushDbOp(c, op) {
+  const ops = c.get('dbOps') || [];
+  ops.push(op);
+  c.set('dbOps', ops);
 }
 
 function migrationHint(err) {
@@ -327,18 +371,89 @@ export function createApp() {
         if (allowed.includes('*') || allowed.includes(origin)) return origin;
         return '';
       },
-      allowHeaders: ['Content-Type', 'Authorization'],
+      allowHeaders: ['Content-Type', 'Authorization', 'If-None-Match'],
       allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      exposeHeaders: ['ETag', 'X-Request-Id'],
     })
   );
+
+  // Structured Cloudflare Observability middleware (GET/POST/PUT/DELETE + DB ops + errors)
+  app.use('*', async (c, next) => {
+    const startedAt = Date.now();
+    const reqId = crypto.randomUUID().slice(0, 8);
+    c.set('reqId', reqId);
+    c.set('dbOps', []);
+
+    let reqBodyPreview;
+    if (['POST', 'PUT', 'PATCH'].includes(c.req.method)) {
+      try {
+        const cloned = c.req.raw.clone();
+        const text = await cloned.text();
+        if (text) {
+          try {
+            reqBodyPreview = sanitizeLogValue(JSON.parse(text));
+          } catch {
+            reqBodyPreview = text.slice(0, 120);
+          }
+        }
+      } catch {
+      }
+    }
+
+    await next();
+
+    const durationMs = Date.now() - startedAt;
+    c.header('X-Request-Id', reqId);
+    const status = c.res?.status || 200;
+    const isErr = status >= 400;
+    const logObj = {
+      ts: new Date().toISOString(),
+      runtime: 'cloudflare-pages',
+      level: isErr ? 'error' : 'info',
+      reqId,
+      method: c.req.method,
+      path: c.req.path,
+      query: c.req.query(),
+      status,
+      durationMs,
+      actor: c.get('authUser')?.email || 'anonymous',
+      payload: reqBodyPreview,
+      dbOps: c.get('dbOps'),
+    };
+    const serialized = JSON.stringify(logObj);
+    if (isErr) console.error('[CF OBS ERROR]', serialized);
+    else console.log('[CF OBS]', serialized);
+  });
+
+  app.onError((err, c) => {
+    console.error(
+      '[CF OBS UNCAUGHT]',
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        reqId: c.get('reqId') || 'unknown',
+        method: c.req.method,
+        path: c.req.path,
+        error: err?.message || String(err),
+        pgCode: err?.pgCode || undefined,
+        details: err?.details || undefined,
+        stack: err?.stack ? String(err.stack).split('\n').slice(0, 5) : undefined,
+      })
+    );
+    return c.json({ error: migrationHint(err) }, 500);
+  });
 
   // ======================== HEALTH (PUBLIC) ========================
   app.get('/health', async (c) => {
     try {
-      const settings = await getAppSettings(c.env);
+      const [settings, syncState] = await Promise.all([getAppSettings(c.env), getSupabaseSyncState(c.env)]);
+      const sb = getSupabaseConfig(c.env);
       return c.json({
         status: 'live',
         runtime: 'cloudflare-pages',
+        syncVersion: Number(syncState.version || 1),
+        realtimeEnabled: Boolean(sb.url && sb.publishableKey),
+        supabaseUrl: sb.url,
+        supabasePublishableKey: sb.publishableKey,
         app: settings.app_name,
         company: settings.company_name,
         timestamp: new Date().toISOString(),
@@ -677,64 +792,144 @@ export function createApp() {
     }
   });
 
-  // ======================== REALTIME SSE & ACTIVITIES ========================
+  app.post('/auth/verify-lock', requireAuth, async (c) => {
+    try {
+      const authUser = c.get('authUser');
+      const body = await c.req.json().catch(() => ({}));
+      const password = String(body?.password || '');
+      if (!password) return c.json({ error: 'Password wajib diisi untuk membuka kunci.' }, 400);
+      if (authUser.password_hash && !verifyPassword(password, authUser.password_hash)) {
+        return c.json({ error: 'Password salah. Layar tetap terkunci.' }, 401);
+      }
+      return c.json({ unlocked: true, user: sanitizeUser(authUser) });
+    } catch (err) {
+      return c.json({ error: migrationHint(err) }, 500);
+    }
+  });
+
+  // ======================== SMART SYNC (EVENT-DRIVEN & ETAG 304) ========================
+  app.get('/sync/version', requireAuth, async (c) => {
+    try {
+      const state = await getSupabaseSyncState(c.env);
+      const version = Number(state.version || 1);
+      const etag = `"bsm-v${version}"`;
+      if (c.req.header('if-none-match') === etag) {
+        pushDbOp(c, { op: 'SYNC_CHECK_304', version });
+        return new Response(null, {
+          status: 304,
+          headers: { ETag: etag, 'Cache-Control': 'no-cache' },
+        });
+      }
+      pushDbOp(c, { op: 'SYNC_CHECK_200', version, lastTable: state.last_table });
+      return c.json(
+        {
+          version,
+          etag,
+          lastTable: state.last_table || 'init',
+          updatedAt: state.updated_at || new Date().toISOString(),
+          runtime: 'cloudflare-pages',
+        },
+        200,
+        { ETag: etag, 'Cache-Control': 'no-cache' }
+      );
+    } catch (err) {
+      return c.json({ error: migrationHint(err) }, 500);
+    }
+  });
+
+  app.get('/bootstrap', requireAuth, async (c) => {
+    try {
+      const officeIdFilter = c.req.query('office_id') ? Number(c.req.query('office_id')) : null;
+      const monthsRange = Math.min(24, Math.max(3, Number(c.req.query('months') || 12)));
+      const syncState = await getSupabaseSyncState(c.env);
+      const version = Number(syncState.version || 1);
+      const etag = `"bsm-v${version}-o${officeIdFilter || 0}-m${monthsRange}"`;
+
+      if (c.req.header('if-none-match') === etag) {
+        pushDbOp(c, { op: 'BOOTSTRAP_304', version });
+        return new Response(null, {
+          status: 304,
+          headers: { ETag: etag, 'Cache-Control': 'no-cache' },
+        });
+      }
+
+      const [hydrated, activities, positions, religions] = await Promise.all([
+        getAllHydratedEmployees(c.env),
+        sbSelect(c.env, 'activity_logs', { order: 'id.desc', limit: 40 }).catch(() => []),
+        sbSelect(c.env, 'positions', { order: 'nama_jabatan.asc' }).catch(() =>
+          DEFAULT_POSITIONS.map((nama_jabatan, idx) => ({ id: idx + 1, nama_jabatan, departemen: 'Operasional' }))
+        ),
+        sbSelect(c.env, 'religions', { order: 'id.asc' }).catch(() =>
+          DEFAULT_RELIGIONS.map((nama_agama, idx) => ({ id: idx + 1, nama_agama }))
+        ),
+      ]);
+
+      const { offices, employees, pkwts, settings } = hydrated;
+      const enrichedOffices = offices.map((o) => {
+        const emps = employees.filter((e) => e.office_id === o.id);
+        return {
+          ...o,
+          total_aktif: emps.filter((e) => e.status_karyawan === 'aktif').length,
+          total_resign: emps.filter((e) => e.status_karyawan === 'keluar').length,
+        };
+      });
+
+      const empMap = new Map(employees.map((e) => [e.id, e]));
+      const enrichedPkwts = [...pkwts]
+        .sort((a, b) => b.id - a.id)
+        .map((p) => {
+          const emp = empMap.get(p.employee_id);
+          if (!emp) return null;
+          return {
+            ...p,
+            employee_nama: emp.nama_karyawan,
+            employee_nib: emp.nib,
+            employee_jabatan: emp.jabatan,
+            employee_status: emp.status_karyawan,
+            office_id: emp.office_id,
+            nama_area: emp.nama_area,
+            kode_kantor: emp.kode_kantor,
+            employee: emp,
+          };
+        })
+        .filter(Boolean);
+
+      pushDbOp(c, { op: 'BOOTSTRAP_200', version, employees: employees.length, offices: enrichedOffices.length });
+      return c.json(
+        {
+          syncVersion: version,
+          etag,
+          runtime: 'cloudflare-pages',
+          offices: enrichedOffices,
+          employees,
+          pkwts: enrichedPkwts,
+          dashboard: buildCfDashboardPayload(officeIdFilter, monthsRange, offices, employees),
+          activities,
+          settings,
+          positions,
+          religions,
+        },
+        200,
+        { ETag: etag, 'Cache-Control': 'no-cache' }
+      );
+    } catch (err) {
+      return c.json({ error: migrationHint(err) }, 500);
+    }
+  });
+
+  // ======================== REALTIME SSE (NO POLLING ON CLOUDFLARE) & ACTIVITIES ========================
   app.get('/events', requireAuth, async (c) => {
     const encoder = new TextEncoder();
-    const env = c.env;
-    let lastSeenId = 0;
-
-    try {
-      const latest = await sbSelect(env, 'activity_logs', { select: 'id', order: 'id.desc', limit: 1 });
-      if (latest[0]?.id) lastSeenId = Number(latest[0].id);
-    } catch {
-      lastSeenId = 0;
-    }
-
-    const stream = new ReadableStream({
-      async start(controller) {
-        const send = (event, data) => {
-          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
-        };
-
-        try {
-          controller.enqueue(encoder.encode('retry: 5000\n'));
-          send('connected', { status: 'connected', timestamp: new Date().toISOString(), mode: 'cloudflare-supabase' });
-
-          // Short-lived poll loop (~45s) so isolate closes cleanly and EventSource reconnects smoothly
-          for (let i = 0; i < 3; i++) {
-            await new Promise((r) => setTimeout(r, 15000));
-            try {
-              const newer = await sbSelect(env, 'activity_logs', {
-                id: `gt.${lastSeenId}`,
-                order: 'id.asc',
-                limit: 10,
-              });
-              for (const act of newer) {
-                lastSeenId = Math.max(lastSeenId, Number(act.id) || 0);
-                send('activity', { activity: act, timestamp: new Date().toISOString() });
-              }
-            } catch {
-              // ignore transient poll error
-            }
-            send('heartbeat', { timestamp: new Date().toISOString() });
-          }
-        } catch {
-          // stream cancelled by client
-        } finally {
-          try {
-            controller.close();
-          } catch {
-          }
-        }
-      },
-    });
-
-    return new Response(stream, {
+    const payload = `event: connected\ndata: ${JSON.stringify({
+      status: 'connected',
+      timestamp: new Date().toISOString(),
+      mode: 'event-driven-no-poll',
+    })}\n\n`;
+    return new Response(encoder.encode(payload), {
       status: 200,
       headers: {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
       },
     });
   });
@@ -951,6 +1146,16 @@ export function createApp() {
       if (!nama) return c.json({ error: 'Nama jabatan wajib diisi.' }, 400);
 
       const created = await sbInsert(c.env, 'positions', { nama_jabatan: nama, departemen: dept });
+      pushDbOp(c, { op: 'INSERT', table: 'positions', id: created.id });
+      await recordCfTransaction(c.env, {
+        action_type: 'INSERT',
+        entity_type: 'position',
+        entity_id: created.id,
+        actor: c.get('authUser').name,
+        summary: `Tambah jabatan: ${created.nama_jabatan}`,
+        before_snapshot: null,
+        after_snapshot: { position: created },
+      });
       await logActivity(c.env, {
         event_type: 'position_created',
         entity_type: 'settings',
@@ -961,6 +1166,7 @@ export function createApp() {
         summary: `Master Jabatan ditambahkan: ${created.nama_jabatan}`,
         details: created.departemen,
       });
+      notifyRealtimeChange(c, 'positions', 'insert', created.id);
       return c.json(created, 201);
     } catch (err) {
       if (isUniqueViolation(err)) return c.json({ error: 'Nama jabatan tersebut sudah terdaftar.' }, 409);
@@ -988,7 +1194,21 @@ export function createApp() {
   app.delete('/positions/:id', requireAuth, async (c) => {
     try {
       const id = Number(c.req.param('id'));
+      const before = await sbSelectOne(c.env, 'positions', { id: eq(id) });
       await sbDelete(c.env, 'positions', { id: eq(id) });
+      if (before) {
+        pushDbOp(c, { op: 'DELETE', table: 'positions', id });
+        await recordCfTransaction(c.env, {
+          action_type: 'DELETE',
+          entity_type: 'position',
+          entity_id: id,
+          actor: c.get('authUser').name,
+          summary: `Hapus jabatan: ${before.nama_jabatan}`,
+          before_snapshot: { position: before },
+          after_snapshot: null,
+        });
+        notifyRealtimeChange(c, 'positions', 'delete', id);
+      }
       return c.json({ deleted: true });
     } catch (err) {
       return c.json({ error: migrationHint(err) }, 500);
@@ -1050,7 +1270,21 @@ export function createApp() {
   app.delete('/religions/:id', requireAuth, async (c) => {
     try {
       const id = Number(c.req.param('id'));
+      const before = await sbSelectOne(c.env, 'religions', { id: eq(id) });
       await sbDelete(c.env, 'religions', { id: eq(id) });
+      if (before) {
+        pushDbOp(c, { op: 'DELETE', table: 'religions', id });
+        await recordCfTransaction(c.env, {
+          action_type: 'DELETE',
+          entity_type: 'religion',
+          entity_id: id,
+          actor: c.get('authUser').name,
+          summary: `Hapus agama: ${before.nama_agama}`,
+          before_snapshot: { religion: before },
+          after_snapshot: null,
+        });
+        notifyRealtimeChange(c, 'religions', 'delete', id);
+      }
       return c.json({ deleted: true });
     } catch (err) {
       return c.json({ error: migrationHint(err) }, 500);
@@ -1069,7 +1303,18 @@ export function createApp() {
   app.put('/settings', requireAuth, async (c) => {
     try {
       const body = await c.req.json().catch(() => ({}));
+      const beforeSettings = await getAppSettings(c.env);
       const updated = await updateAppSettings(c.env, body);
+      pushDbOp(c, { op: 'UPDATE', table: 'app_settings' });
+      await recordCfTransaction(c.env, {
+        action_type: 'UPDATE',
+        entity_type: 'settings',
+        entity_id: null,
+        actor: c.get('authUser').name,
+        summary: 'Pengaturan aplikasi & default PKWT diperbarui',
+        before_snapshot: { settings: beforeSettings },
+        after_snapshot: { settings: updated },
+      });
       await logActivity(c.env, {
         event_type: 'settings_updated',
         entity_type: 'settings',
@@ -1080,6 +1325,7 @@ export function createApp() {
         summary: 'Pengaturan aplikasi & default PKWT diperbarui',
         details: `Pihak 1: ${updated.pihak1_nama} · Kritis < ${updated.contract_critical_days} hr · Warning ≤ ${updated.contract_warning_days} hr`,
       });
+      notifyRealtimeChange(c, 'app_settings', 'update', null);
       return c.json(updated);
     } catch (err) {
       return c.json({ error: migrationHint(err) }, 500);
@@ -1157,119 +1403,63 @@ export function createApp() {
     }
   });
 
+  // ======================== TRANSACTIONS & ROLLBACK ========================
+  app.get('/transactions', requireAuth, async (c) => {
+    try {
+      const limit = Number(c.req.query('limit') || 60);
+      const entityType = String(c.req.query('entity_type') || 'all');
+      const [items, storage] = await Promise.all([
+        listCfTransactions(c.env, limit, entityType),
+        getCfStorageStatus(c.env),
+      ]);
+      pushDbOp(c, { op: 'SELECT', table: 'db_transactions', count: items.length });
+      return c.json({ items, storage });
+    } catch (err) {
+      return c.json({ error: migrationHint(err) }, 500);
+    }
+  });
+
+  app.post('/transactions/:txId/rollback', requireAuth, async (c) => {
+    try {
+      const txId = String(c.req.param('txId') || '').trim();
+      const actor = c.get('authUser')?.name || 'HR Admin';
+      const result = await rollbackCfTransaction(c.env, txId, actor);
+      pushDbOp(c, { op: 'ROLLBACK', txId, entityType: result.entity_type, entityId: result.entity_id });
+      await logActivity(c.env, {
+        event_type: 'transaction_rollback',
+        entity_type: result.entity_type,
+        entity_id: result.entity_id,
+        employee_name: result.tx_id,
+        employee_nib: 'ROLLBACK',
+        actor,
+        summary: result.summary,
+        details: `Transaksi ${result.tx_id} berhasil di-rollback`,
+      });
+      notifyRealtimeChange(c, result.entity_type, 'rollback', result.entity_id);
+      return c.json({ rolledBack: true, ...result });
+    } catch (err) {
+      return c.json({ error: err?.message || migrationHint(err) }, err?.status || 500);
+    }
+  });
+
+  app.post('/transactions/backup', requireAuth, async (c) => {
+    try {
+      const result = await exportCfTransactionBackup(c.env);
+      pushDbOp(c, { op: 'TX_BACKUP', filename: result.filename, count: result.archivedCount });
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: migrationHint(err) }, 500);
+    }
+  });
+
   // ======================== DASHBOARD ========================
   app.get('/dashboard', requireAuth, async (c) => {
     try {
       const officeIdFilter = c.req.query('office_id') ? Number(c.req.query('office_id')) : null;
       const monthsRange = Math.min(24, Math.max(3, Number(c.req.query('months') || 12)));
-
       const { offices, employees: allEmployees } = await getAllHydratedEmployees(c.env);
-
-      const mapPoints = offices.map((o) => {
-        const areaEmps = allEmployees.filter((e) => e.office_id === o.id);
-        const aktif = areaEmps.filter((e) => e.status_karyawan === 'aktif');
-        const keluar = areaEmps.filter((e) => e.status_karyawan === 'keluar');
-        const merah = aktif.filter((e) => e.status_sisa_kontrak === 'merah').length;
-        const kuning = aktif.filter((e) => e.status_sisa_kontrak === 'kuning').length;
-        const hijau = aktif.filter((e) => e.status_sisa_kontrak === 'hijau').length;
-
-        const minMp = Math.max(0, Number(o.min_manpower) || 0);
-        const deficit = minMp > 0 ? Math.max(0, minMp - aktif.length) : 0;
-
-        return {
-          ...o,
-          min_manpower: minMp,
-          deficit_manpower: deficit,
-          total_aktif: aktif.length,
-          total_resign: keluar.length,
-          kontrak_merah: merah,
-          kontrak_kuning: kuning,
-          kontrak_hijau: hijau,
-          bsm_count: aktif.filter((e) => e.note === 'BSM').length,
-          handover_count: aktif.filter((e) => e.note === 'Handover').length,
-          severity: merah > 0 ? 'merah' : kuning > 0 ? 'kuning' : 'hijau',
-        };
-      });
-
-      const understaffedAreas = mapPoints
-        .filter((m) => (!officeIdFilter || m.id === officeIdFilter) && m.min_manpower > 0 && m.total_aktif < m.min_manpower)
-        .sort((a, b) => b.deficit_manpower - a.deficit_manpower || a.nama_area.localeCompare(b.nama_area));
-
-      const scoped = officeIdFilter ? allEmployees.filter((e) => e.office_id === officeIdFilter) : allEmployees;
-      const activeList = scoped.filter((e) => e.status_karyawan === 'aktif');
-      const resignedList = scoped.filter((e) => e.status_karyawan === 'keluar');
-
-      const kontrakMerah = activeList.filter((e) => e.status_sisa_kontrak === 'merah');
-      const kontrakKuning = activeList.filter((e) => e.status_sisa_kontrak === 'kuning');
-      const kontrakHijau = activeList.filter((e) => e.status_sisa_kontrak === 'hijau');
-
-      const jabatanMap = new Map();
-      for (const emp of activeList) {
-        jabatanMap.set(emp.jabatan, (jabatanMap.get(emp.jabatan) || 0) + 1);
-      }
-      const jabatanChart = [...jabatanMap.entries()]
-        .map(([jabatan, total]) => ({ jabatan, total }))
-        .sort((a, b) => b.total - a.total);
-
-      const wibNow = new Date(Date.now() + 7 * 3600 * 1000);
-      const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
-      const buckets = [];
-      for (let i = monthsRange - 1; i >= 0; i--) {
-        const dt = new Date(Date.UTC(wibNow.getUTCFullYear(), wibNow.getUTCMonth() - i, 1));
-        const key = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
-        buckets.push({
-          key,
-          label: `${monthLabels[dt.getUTCMonth()]} ${String(dt.getUTCFullYear()).slice(-2)}`,
-          join: 0,
-          resign: 0,
-        });
-      }
-      const bucketMap = new Map(buckets.map((b) => [b.key, b]));
-
-      for (const emp of scoped) {
-        if (emp.join_date) {
-          const joinKey = String(emp.join_date).slice(0, 7);
-          if (bucketMap.has(joinKey)) bucketMap.get(joinKey).join += 1;
-        }
-        if (emp.status_karyawan === 'keluar' && emp.tanggal_resign) {
-          const resignKey = String(emp.tanggal_resign).slice(0, 7);
-          if (bucketMap.has(resignKey)) bucketMap.get(resignKey).resign += 1;
-        }
-      }
-
-      const exitCategoryMap = new Map();
-      for (const r of resignedList) {
-        const cat = r.kategori_keluar || 'Resign';
-        exitCategoryMap.set(cat, (exitCategoryMap.get(cat) || 0) + 1);
-      }
-
-      const urgentContracts = [...kontrakMerah, ...kontrakKuning]
-        .sort((a, b) => (a.sisa_kontrak_hari ?? 9999) - (b.sisa_kontrak_hari ?? 9999))
-        .slice(0, 12);
-
-      return c.json({
-        liveAt: new Date().toISOString(),
-        filterOfficeId: officeIdFilter,
-        kpi: {
-          totalAktif: activeList.length,
-          totalResign: resignedList.length,
-          totalBsm: activeList.filter((e) => e.note === 'BSM').length,
-          totalHandover: activeList.filter((e) => e.note === 'Handover').length,
-          kontrakMerah: kontrakMerah.length,
-          kontrakKuning: kontrakKuning.length,
-          kontrakHijau: kontrakHijau.length,
-          totalArea: offices.length,
-          totalUnderstaffed: understaffedAreas.length,
-          totalDeficitManpower: understaffedAreas.reduce((sum, m) => sum + m.deficit_manpower, 0),
-        },
-        mapPoints,
-        understaffedAreas,
-        jabatanChart,
-        joinVsResignChart: buckets,
-        exitCategories: [...exitCategoryMap.entries()].map(([kategori, total]) => ({ kategori, total })),
-        urgentContracts,
-        resignedPreview: resignedList.sort((a, b) => (b.tanggal_resign || '').localeCompare(a.tanggal_resign || '')),
-      });
+      pushDbOp(c, { op: 'SELECT', table: 'dashboard', employees: allEmployees.length, offices: offices.length });
+      return c.json(buildCfDashboardPayload(officeIdFilter, monthsRange, offices, allEmployees));
     } catch (err) {
       return c.json({ error: migrationHint(err) }, 500);
     }
@@ -1413,6 +1603,7 @@ export function createApp() {
         updated_at: new Date().toISOString(),
       };
 
+      const before = await sbSelectOne(c.env, 'offices', { id: eq(id) });
       let rows;
       try {
         rows = await sbUpdate(c.env, 'offices', { id: eq(id) }, patch);
@@ -1426,6 +1617,16 @@ export function createApp() {
       }
       if (rows.length === 0) return c.json({ error: 'Data kantor tidak ditemukan.' }, 404);
       const updatedOffice = normalizeOfficeRow(rows[0]);
+      pushDbOp(c, { op: 'UPDATE', table: 'offices', id });
+      await recordCfTransaction(c.env, {
+        action_type: 'UPDATE',
+        entity_type: 'office',
+        entity_id: id,
+        actor: c.get('authUser').name,
+        summary: `Ubah kantor: ${updatedOffice.nama_area} (${updatedOffice.kode_kantor})`,
+        before_snapshot: before ? { office: before } : null,
+        after_snapshot: { office: rows[0] },
+      });
 
       await logActivity(c.env, {
         event_type: 'office_updated',
@@ -1437,6 +1638,7 @@ export function createApp() {
         summary: `Data kantor diperbarui: ${updatedOffice.nama_area}`,
         details: `Pimpinan: ${updatedOffice.nama_pimpinan}`,
       });
+      notifyRealtimeChange(c, 'offices', 'update', id);
       return c.json(updatedOffice);
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -1458,7 +1660,17 @@ export function createApp() {
       }
       const targetOffice = await sbSelectOne(c.env, 'offices', { id: eq(id) });
       await sbDelete(c.env, 'offices', { id: eq(id) });
+      pushDbOp(c, { op: 'DELETE', table: 'offices', id });
       if (targetOffice) {
+        await recordCfTransaction(c.env, {
+          action_type: 'DELETE',
+          entity_type: 'office',
+          entity_id: id,
+          actor: c.get('authUser').name,
+          summary: `Hapus kantor: ${targetOffice.nama_area} (${targetOffice.kode_kantor})`,
+          before_snapshot: { office: targetOffice },
+          after_snapshot: null,
+        });
         await logActivity(c.env, {
           event_type: 'office_deleted',
           entity_type: 'office',
@@ -1468,6 +1680,7 @@ export function createApp() {
           actor: c.get('authUser').name,
           summary: `Kantor dihapus: ${targetOffice.nama_area} (${targetOffice.kode_kantor})`,
         });
+        notifyRealtimeChange(c, 'offices', 'delete', id);
       }
       return c.json({ deleted: true });
     } catch (err) {
@@ -1534,10 +1747,13 @@ export function createApp() {
       const nowIso = new Date().toISOString();
 
       const processedEmps = [];
+      const beforeItems = [];
       for (const rawId of employee_ids) {
         const id = Number(rawId);
         const emp = await sbSelectOne(c.env, 'employees', { id: eq(id) });
         if (!emp) continue;
+        const prevResign = await sbSelectOne(c.env, 'resignations', { employee_id: eq(id) });
+        beforeItems.push({ employee: emp, resignation: prevResign || null });
 
         await sbUpdate(c.env, 'employees', { id: eq(id) }, { status_karyawan: 'keluar', updated_at: nowIso });
         await sbUpsert(
@@ -1563,6 +1779,20 @@ export function createApp() {
           diproses_oleh: actor,
         });
         processedEmps.push(emp);
+      }
+
+      if (beforeItems.length > 0) {
+        pushDbOp(c, { op: 'RESIGN', table: 'employees+resignations', count: beforeItems.length });
+        await recordCfTransaction(c.env, {
+          action_type: 'RESIGN',
+          entity_type: 'resignation',
+          entity_id: beforeItems[0].employee.id,
+          actor,
+          summary: `Proses keluar (${kategori}) untuk ${beforeItems.length} karyawan`,
+          before_snapshot: { items: beforeItems },
+          after_snapshot: { kategori_keluar: kategori, tanggal_resign: tgl },
+        });
+        notifyRealtimeChange(c, 'resignations', 'resign', beforeItems[0].employee.id);
       }
 
       for (const emp of processedEmps) {
@@ -1684,6 +1914,17 @@ export function createApp() {
         throw pkwtErr;
       }
 
+      await recordCfTransaction(c.env, {
+        action_type: 'INSERT',
+        entity_type: 'employee',
+        entity_id: created.id,
+        actor: c.get('authUser').name,
+        summary: `Tambah karyawan: ${created.nama_karyawan} (${created.nib})`,
+        before_snapshot: null,
+        after_snapshot: { employee: created, pkwts: [pkwt1] },
+      });
+      pushDbOp(c, { op: 'INSERT', table: 'employees+pkwt', id: created.id });
+
       await logActivity(c.env, {
         event_type: 'employee_created',
         entity_type: 'employee',
@@ -1694,6 +1935,7 @@ export function createApp() {
         summary: `Karyawan baru ditambahkan: ${created.nama_karyawan}`,
         details: `${created.jabatan} · ${office.nama_area} · PKWT 1 (${durasi} bln)`,
       });
+      notifyRealtimeChange(c, 'employees', 'insert', created.id);
 
       return c.json(hydrateEmployeeRow(created, [pkwt1], office, null, [], settings), 201);
     } catch (err) {
@@ -1751,6 +1993,17 @@ export function createApp() {
       );
       if (rows.length === 0) return c.json({ error: 'Karyawan tidak ditemukan.' }, 404);
 
+      pushDbOp(c, { op: 'UPDATE', table: 'employees', id });
+      await recordCfTransaction(c.env, {
+        action_type: 'UPDATE',
+        entity_type: 'employee',
+        entity_id: id,
+        actor: c.get('authUser').name,
+        summary: `Ubah data karyawan: ${rows[0].nama_karyawan} (${rows[0].nib})`,
+        before_snapshot: { employee: before },
+        after_snapshot: { employee: rows[0] },
+      });
+
       const hydrated = await getHydratedEmployeeById(c.env, id);
       const changes = [];
       if (before.office_id !== hydrated.office_id) changes.push(`Area → ${hydrated.nama_area || hydrated.office_id}`);
@@ -1767,6 +2020,7 @@ export function createApp() {
         summary: `Data karyawan diperbarui: ${hydrated.nama_karyawan}`,
         details: changes.length > 0 ? changes.join(' · ') : `${hydrated.jabatan} · ${hydrated.nama_area || ''}`,
       });
+      notifyRealtimeChange(c, 'employees', 'update', id);
       return c.json(hydrated);
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -1782,7 +2036,23 @@ export function createApp() {
       const emp = await sbSelectOne(c.env, 'employees', { id: eq(id) });
       if (!emp) return c.json({ error: 'Karyawan tidak ditemukan.' }, 404);
 
+      const [pkwts, resignation, resignation_history] = await Promise.all([
+        sbSelect(c.env, 'pkwt_contracts', { employee_id: eq(id), order: 'pkwt_ke.asc' }),
+        sbSelectOne(c.env, 'resignations', { employee_id: eq(id) }),
+        sbSelect(c.env, 'resignation_history', { employee_id: eq(id), order: 'id.asc' }),
+      ]);
+
       await sbDelete(c.env, 'employees', { id: eq(id) });
+      pushDbOp(c, { op: 'DELETE', table: 'employees', id });
+      const txId = await recordCfTransaction(c.env, {
+        action_type: 'DELETE',
+        entity_type: 'employee',
+        entity_id: id,
+        actor: c.get('authUser').name,
+        summary: `Hapus karyawan: ${emp.nama_karyawan} (${emp.nib})`,
+        before_snapshot: { employee: emp, pkwts, resignation, resignation_history },
+        after_snapshot: null,
+      });
       await logActivity(c.env, {
         event_type: 'employee_deleted',
         entity_type: 'employee',
@@ -1791,9 +2061,10 @@ export function createApp() {
         employee_nib: emp.nib,
         actor: c.get('authUser').name,
         summary: `Data karyawan dihapus permanen: ${emp.nama_karyawan}`,
-        details: `${emp.nib} · ${emp.jabatan}`,
+        details: `${emp.nib} · ${emp.jabatan}${txId ? ` · Undo TX: ${txId}` : ''}`,
       });
-      return c.json({ deleted: true });
+      notifyRealtimeChange(c, 'employees', 'delete', id);
+      return c.json({ deleted: true, tx_id: txId });
     } catch (err) {
       return c.json({ error: migrationHint(err) }, 500);
     }
@@ -1851,6 +2122,17 @@ export function createApp() {
         summary: `Perpanjangan PKWT ${nextKe}: ${emp.nama_karyawan}`,
         details: `No. ${noSurat} · ${tanggal_mulai} s.d. ${endIso} (${durasi} bln)`,
       });
+      pushDbOp(c, { op: 'INSERT', table: 'pkwt_contracts', id: createdPkwt.id });
+      await recordCfTransaction(c.env, {
+        action_type: 'INSERT',
+        entity_type: 'pkwt',
+        entity_id: createdPkwt.id,
+        actor: c.get('authUser').name,
+        summary: `Tambah PKWT ${nextKe}: ${emp.nama_karyawan} (${noSurat})`,
+        before_snapshot: null,
+        after_snapshot: { pkwt: createdPkwt },
+      });
+      notifyRealtimeChange(c, 'pkwt_contracts', 'insert', createdPkwt.id);
 
       const hydrated = await getHydratedEmployeeById(c.env, employeeId);
       return c.json({ pkwt: createdPkwt, employee: hydrated }, 201);
@@ -1867,6 +2149,7 @@ export function createApp() {
       const durasi = Math.max(1, Number(durasi_bulan));
       const endIso = tanggal_selesai || addMonthsISO(tanggal_mulai, durasi);
 
+      const before = await sbSelectOne(c.env, 'pkwt_contracts', { id: eq(pkwtId) });
       const rows = await sbUpdate(
         c.env,
         'pkwt_contracts',
@@ -1883,6 +2166,17 @@ export function createApp() {
       );
       if (rows.length === 0) return c.json({ error: 'Data PKWT tidak ditemukan.' }, 404);
       const updatedPkwt = normalizePkwtRow(rows[0]);
+      pushDbOp(c, { op: 'UPDATE', table: 'pkwt_contracts', id: pkwtId });
+      await recordCfTransaction(c.env, {
+        action_type: 'UPDATE',
+        entity_type: 'pkwt',
+        entity_id: pkwtId,
+        actor: c.get('authUser').name,
+        summary: `Ubah PKWT ${updatedPkwt.pkwt_ke}: ${updatedPkwt.nomor_surat}`,
+        before_snapshot: before ? { pkwt: before } : null,
+        after_snapshot: { pkwt: updatedPkwt },
+      });
+      notifyRealtimeChange(c, 'pkwt_contracts', 'update', pkwtId);
       const emp = await sbSelectOne(c.env, 'employees', { id: eq(updatedPkwt.employee_id) });
 
       await logActivity(c.env, {
@@ -1911,6 +2205,16 @@ export function createApp() {
       }
       const emp = await sbSelectOne(c.env, 'employees', { id: eq(target.employee_id) });
       await sbDelete(c.env, 'pkwt_contracts', { id: eq(pkwtId) });
+      pushDbOp(c, { op: 'DELETE', table: 'pkwt_contracts', id: pkwtId });
+      const txId = await recordCfTransaction(c.env, {
+        action_type: 'DELETE',
+        entity_type: 'pkwt',
+        entity_id: pkwtId,
+        actor: c.get('authUser').name,
+        summary: `Hapus PKWT ${target.pkwt_ke}: ${emp?.nama_karyawan || ''} (${target.nomor_surat})`,
+        before_snapshot: { pkwt: target },
+        after_snapshot: null,
+      });
 
       await logActivity(c.env, {
         event_type: 'pkwt_deleted',
@@ -1920,9 +2224,10 @@ export function createApp() {
         employee_nib: emp?.nib || '',
         actor: c.get('authUser').name,
         summary: `Riwayat PKWT ${target.pkwt_ke} dihapus: ${emp?.nama_karyawan || ''}`,
-        details: target.nomor_surat,
+        details: `${target.nomor_surat}${txId ? ` · Undo TX: ${txId}` : ''}`,
       });
-      return c.json({ deleted: true });
+      notifyRealtimeChange(c, 'pkwt_contracts', 'delete', pkwtId);
+      return c.json({ deleted: true, tx_id: txId });
     } catch (err) {
       return c.json({ error: migrationHint(err) }, 500);
     }
@@ -1959,6 +2264,17 @@ export function createApp() {
           diproses_oleh: actor,
         }
       );
+      pushDbOp(c, { op: 'UPDATE', table: 'resignations', employeeId });
+      await recordCfTransaction(c.env, {
+        action_type: 'UPDATE',
+        entity_type: 'resignation',
+        entity_id: employeeId,
+        actor,
+        summary: `Ubah data keluar: ${emp.nama_karyawan} (${kategori})`,
+        before_snapshot: { items: [{ employee: emp, resignation: existing }] },
+        after_snapshot: { items: [{ employee: emp, resignation: { ...existing, kategori_keluar: kategori, tanggal_resign: tgl, alasan: alasanStr, keterangan_tambahan: ketStr, diproses_oleh: actor } }] },
+      });
+      notifyRealtimeChange(c, 'resignations', 'update', employeeId);
 
       const latestHist = await sbSelect(c.env, 'resignation_history', {
         employee_id: eq(employeeId),
@@ -2048,6 +2364,16 @@ export function createApp() {
       }
 
       await sbDelete(c.env, 'resignations', { employee_id: eq(id) });
+      pushDbOp(c, { op: 'RESTORE', table: 'employees+resignations', id });
+      await recordCfTransaction(c.env, {
+        action_type: 'RESTORE',
+        entity_type: 'resignation',
+        entity_id: id,
+        actor,
+        summary: `Batalkan status keluar: ${emp.nama_karyawan} (${emp.nib})`,
+        before_snapshot: { items: [{ employee: emp, resignation: currentResign || null }] },
+        after_snapshot: { status_karyawan: 'aktif' },
+      });
 
       await logActivity(c.env, {
         event_type: 'resign_cancelled',
@@ -2059,6 +2385,7 @@ export function createApp() {
         summary: `Status keluar dibatalkan — karyawan kembali aktif: ${emp.nama_karyawan}`,
         details: `${emp.nib} · ${alasanPembatalan}`,
       });
+      notifyRealtimeChange(c, 'employees', 'restore', id);
 
       return c.json({ restored: true, employee_id: id, nib: emp.nib });
     } catch (err) {

@@ -83,51 +83,42 @@ export const LiveActivityFeed: React.FC<LiveActivityFeedProps> = ({
   return (
     <div className="fl-panel overflow-hidden">
       <div
-        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
+        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
         style={{
           borderBottom: '1px solid var(--line)',
-          background: isConnected
-            ? 'linear-gradient(90deg, rgba(220, 38, 38, 0.08) 0%, transparent 55%)'
-            : 'var(--surface-2)',
+          background: 'var(--surface-2)',
         }}
       >
-        <div className="flex items-center gap-3">
-          {isConnected ? (
-            <span className="bsm-live-broadcast shrink-0" title="Koneksi Real-time SSE Aktif">
-              <span className="bsm-live-broadcast-dot" />
-              <span>LIVE</span>
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`bsm-live-status shrink-0 ${
+              isConnected ? 'bsm-live-connected' : isReconnecting ? 'bsm-live-reconnecting' : 'bsm-live-disconnected'
+            }`}
+            title={isConnected ? 'Sinkronisasi real-time aktif' : 'Status sambungan server'}
+          >
+            <span className="bsm-live-dot !h-2 !w-2">
+              <span className="bsm-live-dot-core !h-2 !w-2" style={{ background: isConnected ? '#16a34a' : isReconnecting ? '#d97706' : '#dc2626' }} />
             </span>
-          ) : isReconnecting ? (
-            <span className="bsm-live-status bsm-live-reconnecting shrink-0 !px-3 !py-1.5 !text-xs">
-              <span className="bsm-live-dot">
-                <span className="bsm-live-dot-core" style={{ background: '#d97706' }} />
-              </span>
-              RECONNECTING
-            </span>
-          ) : (
-            <span className="bsm-live-status bsm-live-disconnected shrink-0 !px-3 !py-1.5 !text-xs">
-              <WifiOff className="h-3.5 w-3.5" />
-              OFFLINE
-            </span>
-          )}
+            <span>{isConnected ? 'AKTIF' : isReconnecting ? 'SYNC' : 'OFFLINE'}</span>
+          </span>
 
           <div>
             <div className="flex items-center gap-1.5">
-              <Radio className="h-4 w-4" style={{ color: isConnected ? '#ef4444' : 'var(--text-3)' }} />
-              <h3 className="font-display text-sm font-extrabold tracking-tight" style={{ color: 'var(--text)' }}>
-                LIVE REPORT · Aktivitas HRIS
+              <Radio className="h-3.5 w-3.5" style={{ color: 'var(--brand-blue)' }} />
+              <h3 className="font-display text-sm font-bold tracking-tight" style={{ color: 'var(--text)' }}>
+                Log Aktivitas HRIS
               </h3>
             </div>
             <p className="font-mono-num text-[11px]" style={{ color: 'var(--text-3)' }}>
-              {isConnected ? 'Siaran data real-time aktif' : 'Menunggu sambungan server'}
-              {lastUpdated ? ` · Update ${lastUpdated.toLocaleTimeString('id-ID', { hour12: false })} WIB` : ''}
+              {isConnected ? 'Terhubung · Perubahan tercatat otomatis' : 'Menunggu sambungan server'}
+              {lastUpdated ? ` · ${lastUpdated.toLocaleTimeString('id-ID', { hour12: false })} WIB` : ''}
             </p>
           </div>
         </div>
 
         <div
           className="flex items-center gap-1 rounded-lg p-0.5 text-[11px]"
-          style={{ background: 'var(--surface-2)', border: '1px solid var(--line)' }}
+          style={{ background: 'var(--surface)', border: '1px solid var(--line)' }}
         >
           {(
             [
@@ -157,15 +148,15 @@ export const LiveActivityFeed: React.FC<LiveActivityFeedProps> = ({
         <div
           className="flex items-center gap-2.5 px-4 py-2 text-xs"
           style={{
-            background: 'var(--surface-2)',
+            background: 'var(--surface)',
             borderBottom: '1px solid var(--line)',
           }}
         >
           <span
-            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-white"
-            style={{ background: isConnected ? '#dc2626' : 'var(--brand-blue)' }}
+            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+            style={{ background: 'var(--brand-blue-soft)', color: 'var(--brand-blue)' }}
           >
-            TERBARU
+            Terbaru
           </span>
           <span className="truncate font-semibold" style={{ color: 'var(--text)' }}>
             {latestItem.summary}

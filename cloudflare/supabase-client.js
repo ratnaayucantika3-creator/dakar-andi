@@ -10,6 +10,8 @@ export const SUPABASE_TABLES = [
   'users',
   'sessions',
   'activity_logs',
+  'db_transactions',
+  'sync_state',
 ];
 
 export const SUPABASE_SETUP_SQL = `-- Jalankan database/supabase-cloudflare-migration.sql di Supabase SQL Editor
@@ -315,5 +317,51 @@ export async function getSupabaseStatus(env) {
       setupSql: SUPABASE_SETUP_SQL,
       message: `Koneksi Supabase error: ${err.message}`,
     };
+  }
+}
+
+export async function getSupabaseSyncState(env) {
+  try {
+    const row = await sbSelectOne(env, 'sync_state', { id: 'eq.1', select: 'version,last_table,updated_at' });
+    if (row) return row;
+  } catch (err) {
+    if (!isMissingTableError(err)) {
+      // Fallback gracefully if migration hasn't created sync_state yet
+    }
+  }
+  try {
+    const latest = await sbSelectOne(env, 'activity_logs', { select: 'id,created_at', order: 'id.desc' });
+    return {
+      version: Number(latest?.id || 1),
+      last_table: 'activity_logs',
+      updated_at: latest?.created_at || new Date().toISOString(),
+    };
+  } catch {
+    return { version: 1, last_table: 'init', updated_at: new Date().toISOString() };
+  }
+}
+
+export async function broadcastSupabaseChange(env, payload = {}) {
+  try {
+    const cfg = getSupabaseConfig(env);
+    if (!cfg.configured) return;
+    await fetch(`${cfg.url}/realtime/v1/api/broadcast`, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(cfg),
+      body: JSON.stringify({
+        messages: [
+          {
+            topic: 'bsm-hris-sync',
+            event: 'db_change',
+            payload: {
+              ...payload,
+              ts: new Date().toISOString(),
+            },
+          },
+        ],
+      }),
+    });
+  } catch {
+    // Non-fatal: client still reconciles on focus / manual sync via ETag
   }
 }

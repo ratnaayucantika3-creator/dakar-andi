@@ -6,7 +6,7 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const sqlitePath = path.resolve(process.cwd(), process.env.SQLITE_PATH || './data/bsm_hris.db');
+export const sqlitePath = path.resolve(process.cwd(), process.env.SQLITE_PATH || './data/bsm_hris.db');
 fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
 
 export const db = new DatabaseSync(sqlitePath);
@@ -389,6 +389,32 @@ export function initSchema() {
       created_at  TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS db_transactions (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      tx_id            TEXT NOT NULL UNIQUE,
+      action_type      TEXT NOT NULL,
+      entity_type      TEXT NOT NULL,
+      entity_id        INTEGER,
+      actor            TEXT NOT NULL DEFAULT 'HR Admin',
+      summary          TEXT NOT NULL DEFAULT '',
+      before_snapshot  TEXT,
+      after_snapshot   TEXT,
+      rolled_back      INTEGER NOT NULL DEFAULT 0,
+      rolled_back_at   TEXT,
+      rolled_back_by   TEXT NOT NULL DEFAULT '',
+      archived_to_file TEXT NOT NULL DEFAULT '',
+      created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_state (
+      id         INTEGER PRIMARY KEY CHECK (id = 1),
+      version    INTEGER NOT NULL DEFAULT 1,
+      last_table TEXT NOT NULL DEFAULT 'init',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    INSERT OR IGNORE INTO sync_state (id, version, last_table) VALUES (1, 1, 'init');
+
     CREATE INDEX IF NOT EXISTS idx_employees_office ON employees(office_id);
     CREATE INDEX IF NOT EXISTS idx_employees_status ON employees(status_karyawan);
     CREATE INDEX IF NOT EXISTS idx_employees_ktp ON employees(no_ktp);
@@ -396,6 +422,8 @@ export function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_resign_date ON resignations(tanggal_resign);
     CREATE INDEX IF NOT EXISTS idx_resign_hist_emp ON resignation_history(employee_id);
     CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_db_tx_created ON db_transactions(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_db_tx_entity ON db_transactions(entity_type, entity_id);
   `);
 
   const officeCols = db.prepare('PRAGMA table_info(offices)').all().map((c) => c.name);
@@ -538,10 +566,28 @@ export function initSchema() {
   }
 }
 
-export function runInTransaction(fn) {
+export function getSyncState() {
+  const row = db.prepare('SELECT version, last_table, updated_at FROM sync_state WHERE id = 1').get();
+  return row || { version: 1, last_table: 'init', updated_at: new Date().toISOString() };
+}
+
+export function bumpSyncVersion(tableName = 'mutation') {
+  db.prepare(`
+    INSERT INTO sync_state (id, version, last_table, updated_at)
+    VALUES (1, 2, ?, datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      version = sync_state.version + 1,
+      last_table = excluded.last_table,
+      updated_at = datetime('now')
+  `).run(String(tableName));
+  return getSyncState();
+}
+
+export function runInTransaction(fn, syncTable = 'mutation') {
   db.exec('BEGIN IMMEDIATE TRANSACTION;');
   try {
     const result = fn();
+    bumpSyncVersion(syncTable);
     db.exec('COMMIT;');
     return result;
   } catch (err) {

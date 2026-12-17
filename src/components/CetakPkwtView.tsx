@@ -19,7 +19,7 @@ import { formatRupiah, formatShortDate, toRoman } from '../utils/format';
 import { PkwtDocumentSheet } from './PkwtDocumentSheet';
 import { PremiumDropdown } from './PremiumDropdown';
 import { RupiahInput } from './RupiahInput';
-import { SaasFilterBar, type ActiveFilterTag } from './SaasFilterBar';
+import { SaasFilterBar, type ActiveFilterTag, type SearchSuggestion } from './SaasFilterBar';
 
 function compareDateIso(a?: string | null, b?: string | null, dir: 'asc' | 'desc' = 'asc'): number {
   const ta = a ? Date.parse(a) : Number.NaN;
@@ -201,6 +201,25 @@ export const CetakPkwtView: React.FC<CetakPkwtViewProps> = ({
     });
   }
 
+  const pkwtSuggestions = useMemo<SearchSuggestion[]>(() => {
+    if (selectMode === 'nomor') {
+      return pkwtList.map((p) => ({
+        id: `pkwt-${p.id}`,
+        label: p.nomor_surat,
+        sublabel: `${p.employee_nama} · PKWT ${p.pkwt_ke} · ${p.nama_area}`,
+        category: `PKWT ${p.pkwt_ke}`,
+        value: p.nomor_surat,
+      }));
+    }
+    return employees.map((e) => ({
+      id: `emp-${e.id}`,
+      label: e.nama_karyawan,
+      sublabel: `${e.nib} · ${e.jabatan} · ${e.nama_area}`,
+      category: e.current_pkwt_label,
+      value: e.nama_karyawan,
+    }));
+  }, [selectMode, pkwtList, employees]);
+
   return (
     <div className="space-y-4">
       <div className="fl-panel flex flex-wrap items-center justify-between gap-3 p-4">
@@ -279,6 +298,7 @@ export const CetakPkwtView: React.FC<CetakPkwtViewProps> = ({
         search={searchQuery}
         onSearchChange={setSearchQuery}
         searchPlaceholder={selectMode === 'nomor' ? 'Cari Nomor Surat PKWT, Nama Karyawan, Area...' : 'Cari Nama Karyawan, NIB, Jabatan...'}
+        suggestions={pkwtSuggestions}
         filters={
           <PremiumDropdown
             options={[
